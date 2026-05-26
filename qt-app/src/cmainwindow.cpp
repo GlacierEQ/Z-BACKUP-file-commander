@@ -20,7 +20,9 @@
 #include "aboutdialog/caboutdialog.h"
 #include "widgets/cpersistentwindow.h"
 #include "widgets/widgetutils.h"
+#include "filesystemhelpers/filestatistics.h"
 #include "filesystemhelpers/filesystemhelpers.hpp"
+#include "tools/CFileStatsWindow.h"
 #include "version.h"
 
 DISABLE_COMPILER_WARNINGS
@@ -35,7 +37,10 @@ DISABLE_COMPILER_WARNINGS
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QProcess>
+#include <QScreen>
+#include <QShortcut>
 #include <QSortFilterProxyModel>
 #include <QTimer>
 #include <QWidgetList>
@@ -203,7 +208,7 @@ void CMainWindow::initActions()
 	connect(ui->action_Show_hidden_files, &QAction::triggered, this, &CMainWindow::showHiddenFiles);
 	connect(ui->actionShowAllFiles, &QAction::triggered, this, &CMainWindow::showAllFilesFromCurrentFolderAndBelow);
 	connect(ui->action_Settings, &QAction::triggered, this, &CMainWindow::openSettingsDialog);
-	connect(ui->actionCalculate_occupied_space, &QAction::triggered, this, &CMainWindow::calculateOccupiedSpace);
+	connect(ui->actionCalculate_occupied_space, &QAction::triggered, this, &CMainWindow::calculateStatistics);
 	connect(ui->actionCalculate_each_folder_s_size, &QAction::triggered, this, &CMainWindow::calculateEachFolderSize);
 	connect(ui->actionQuick_view, &QAction::triggered, this, &CMainWindow::toggleQuickView);
 	connect(ui->actionFilter_items, &QAction::triggered, this, &CMainWindow::filterItemsByName);
@@ -241,6 +246,7 @@ bool CMainWindow::copyFiles(std::vector<CFileSystemObject>&& files, const QStrin
 	}
 
 	CCopyMoveDialog * dialog = new CCopyMoveDialog(this, operationCopy, std::move(files), toPosixSeparators(prompt.text()), this);
+	registerFileOperationDialog(dialog);
 	dialog->show();
 
 	return true;
@@ -263,9 +269,32 @@ bool CMainWindow::moveFiles(std::vector<CFileSystemObject>&& files, const QStrin
 	}
 
 	CCopyMoveDialog * dialog = new CCopyMoveDialog(this, operationMove, std::move(files), toPosixSeparators(prompt.text()), this);
+	registerFileOperationDialog(dialog);
 	dialog->show();
 
 	return true;
+}
+
+QPoint CMainWindow::nextBackgroundDialogPosition() const
+{
+	QPoint pos;
+	for (auto it = _activeFileOperationDialogs.rbegin(); it != _activeFileOperationDialogs.rend(); ++it)
+	{
+		CFileOperationDialogBase* dialog = *it;
+		if (!dialog->isInBackgroundMode())
+			continue;
+
+		const QRect dialogGeometry = dialog->frameGeometry();
+		// Check if the dialog fits on screen
+		const QRect screenGeometry = screen()->availableGeometry();
+		const QPoint bottomRight = QPoint{ dialogGeometry.right(), frameGeometry().top() };
+		if (screenGeometry.contains(bottomRight.x() + dialogGeometry.width(), bottomRight.y() - dialogGeometry.height()))
+			return bottomRight;
+		else // No space left
+			return frameGeometry().topLeft() + QPoint{ 20, 20 };
+	}
+
+	return frameGeometry().topLeft();
 }
 
 void CMainWindow::closeEvent(QCloseEvent *e)
@@ -457,6 +486,7 @@ void CMainWindow::deleteFilesIrrevocably()
 	if (QMessageBox::question(this, tr("Are you sure?"), tr("Do you want to delete the selected files and folders completely?"), QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes)
 	{
 		CDeleteProgressDialog * dialog = new CDeleteProgressDialog(this, std::move(items), _otherFileList->currentDirPathNative(), this);
+		registerFileOperationDialog(dialog);
 		dialog->show();
 	}
 #endif
@@ -556,7 +586,14 @@ void CMainWindow::editFile()
 	if (!currentFile.isEmpty())
 	{
 #ifdef __APPLE__
-		const bool started = std::system((QString("open -n \"") + CSettings().value(KEY_EDITOR_PATH).toString() + "\" --args \"" + currentFile + "\"").toUtf8().constData()) == 0;
+		QString program = CSettings().value(KEY_EDITOR_PATH).toString();
+		bool started = false;
+		if (program.endsWith(".app"))
+			started = QProcess::startDetached("open", QStringList{"-a", program, currentFile});
+		else
+			started = QProcess::startDetached(program, QStringList{currentFile});
+
+		//const bool started = std::system((QString("open -a \"") +  + "\" --args \"" + currentFile + "\"").toUtf8().constData()) == 0;
 #else
 		const bool started = QProcess::startDetached(editorPath, {currentFile});
 #endif
@@ -632,7 +669,7 @@ bool CMainWindow::executeCommand(const QString& commandLineText)
 		return false;
 
 	OsShell::executeShellCommand(commandLineText, _currentFileList->currentDirPathNative());
-	QTimer::singleShot(0, this, [this]() { CSettings().setValue(KEY_LAST_COMMANDS_EXECUTED, ui->_commandLine->items()); }); // Saving the list AFTER the combobox actually accepts the newly added item
+	QMetaObject::invokeMethod(this, [this]() { CSettings().setValue(KEY_LAST_COMMANDS_EXECUTED, ui->_commandLine->items()); }, Qt::QueuedConnection); // Saving the list AFTER the combobox actually accepts the newly added item
 	clearCommandLineAndRestoreFocus();
 
 	return true;
@@ -731,17 +768,21 @@ void CMainWindow::openSettingsDialog()
 	settings.exec();
 }
 
-void CMainWindow::calculateOccupiedSpace()
+void CMainWindow::calculateStatistics()
 {
 	if (!_currentFileList)
 		return;
 
-	const FilesystemObjectsStatistics stats = _controller->calculateStatistics(_currentFileList->panelPosition(), _currentFileList->selectedItemsHashes());
+	const auto hashes = _currentFileList->selectedItemsHashes();
+	const auto paths = _controller->panel(_currentFileList->panelPosition()).itemPathsByHashes(hashes);
+	const FileStatistics stats = calculateStatsFor(paths);
 	if (stats.empty())
 		return;
 
-	QMessageBox::information(this, tr("Occupied space"), tr("Statistics for the selected items(including subitems):\nFiles: %1\nFolders: %2\nOccupied space: %3\n%4").
-		arg(stats.files).arg(stats.folders).arg(fileSizeToString(stats.occupiedSpace), fileSizeToString(stats.occupiedSpace, 'B', QString{ ' ' })));
+	auto* statsWindow = new CFileStatsWindow(this, stats, *_controller);
+	statsWindow->setAttribute(Qt::WA_DeleteOnClose);
+	WidgetUtils::centerWidgetOnScreen(statsWindow, 0.7);
+	statsWindow->show();
 }
 
 void CMainWindow::calculateEachFolderSize()
@@ -930,4 +971,16 @@ bool CMainWindow::fileListReturnPressed()
 void CMainWindow::quickViewCurrentFile()
 {
 	otherPanelDisplayController().startQuickView(CPluginEngine::get().createViewerWindowForCurrentFile());
+}
+
+void CMainWindow::registerFileOperationDialog(CFileOperationDialogBase* dialog)
+{
+	_activeFileOperationDialogs.push_back(dialog);
+	connect(dialog, &QObject::destroyed, this, &CMainWindow::onFileDialogFinished);
+}
+
+void CMainWindow::onFileDialogFinished(QObject* object)
+{
+	const size_t count = std::erase(_activeFileOperationDialogs, object);
+	assert_and_return_r(count > 0, );
 }

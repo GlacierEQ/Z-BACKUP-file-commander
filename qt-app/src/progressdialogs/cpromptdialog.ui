@@ -6,28 +6,43 @@
    <rect>
     <x>0</x>
     <y>0</y>
-    <width>611</width>
-    <height>266</height>
+    <width>608</width>
+    <height>161</height>
    </rect>
   </property>
   <property name="windowTitle">
    <string>User input required</string>
   </property>
   <layout class="QVBoxLayout" name="verticalLayout">
+   <property name="spacing">
+    <number>1</number>
+   </property>
+   <property name="leftMargin">
+    <number>1</number>
+   </property>
+   <property name="topMargin">
+    <number>6</number>
+   </property>
+   <property name="rightMargin">
+    <number>1</number>
+   </property>
+   <property name="bottomMargin">
+    <number>6</number>
+   </property>
    <item>
     <widget class="QLabel" name="lblQuestion">
      <property name="text">
       <string>Question</string>
      </property>
      <property name="alignment">
-      <set>Qt::AlignCenter</set>
+      <set>Qt::AlignmentFlag::AlignCenter</set>
      </property>
     </widget>
    </item>
    <item>
     <widget class="QStackedWidget" name="stackedWidget">
      <property name="currentIndex">
-      <number>1</number>
+      <number>0</number>
      </property>
      <widget class="QWidget" name="twoFiles">
       <layout class="QVBoxLayout" name="verticalLayout_2">
@@ -45,8 +60,11 @@
        </property>
        <item>
         <layout class="QHBoxLayout" name="horizontalLayout">
+         <property name="spacing">
+          <number>4</number>
+         </property>
          <item>
-          <layout class="QGridLayout" name="sourceFileInfo">
+          <layout class="QGridLayout" name="sourceFileInfo" columnstretch="0,1">
            <item row="0" column="0">
             <widget class="QLabel" name="label">
              <property name="text">
@@ -55,7 +73,13 @@
             </widget>
            </item>
            <item row="0" column="1">
-            <widget class="QLabel" name="lblSrcFile">
+            <widget class="CLabelMidElision" name="lblSrcFile">
+             <property name="sizePolicy">
+              <sizepolicy hsizetype="Ignored" vsizetype="Preferred">
+               <horstretch>0</horstretch>
+               <verstretch>0</verstretch>
+              </sizepolicy>
+             </property>
              <property name="text">
               <string>TextLabel</string>
              </property>
@@ -92,20 +116,7 @@
           </layout>
          </item>
          <item>
-          <spacer name="horizontalSpacer">
-           <property name="orientation">
-            <enum>Qt::Horizontal</enum>
-           </property>
-           <property name="sizeHint" stdset="0">
-            <size>
-             <width>0</width>
-             <height>20</height>
-            </size>
-           </property>
-          </spacer>
-         </item>
-         <item>
-          <layout class="QGridLayout" name="destFileInfo">
+          <layout class="QGridLayout" name="destFileInfo" columnstretch="0,1">
            <item row="0" column="0">
             <widget class="QLabel" name="label_4">
              <property name="text">
@@ -114,7 +125,13 @@
             </widget>
            </item>
            <item row="0" column="1">
-            <widget class="QLabel" name="lblDstFile">
+            <widget class="CLabelMidElision" name="lblDstFile">
+             <property name="sizePolicy">
+              <sizepolicy hsizetype="Ignored" vsizetype="Preferred">
+               <horstretch>0</horstretch>
+               <verstretch>0</verstretch>
+              </sizepolicy>
+             </property>
              <property name="text">
               <string>TextLabel</string>
              </property>
@@ -159,15 +176,15 @@
            <property name="text">
             <string>Overwrite</string>
            </property>
-           <property name="default">
-            <bool>true</bool>
-           </property>
           </widget>
          </item>
          <item row="1" column="1">
           <widget class="QPushButton" name="btnOverwriteAll">
            <property name="text">
             <string>Overwrite All</string>
+           </property>
+           <property name="default">
+            <bool>true</bool>
            </property>
           </widget>
          </item>
@@ -234,7 +251,13 @@
           </widget>
          </item>
          <item row="0" column="1">
-          <widget class="QLabel" name="m_lblItemBeingDeleted">
+          <widget class="CLabelMidElision" name="m_lblItemBeingDeleted">
+           <property name="sizePolicy">
+            <sizepolicy hsizetype="Ignored" vsizetype="Preferred">
+             <horstretch>0</horstretch>
+             <verstretch>0</verstretch>
+            </sizepolicy>
+           </property>
            <property name="text">
             <string>C:/1.txt</string>
            </property>
@@ -246,7 +269,7 @@
             <string>Size</string>
            </property>
            <property name="alignment">
-            <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
+            <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
            </property>
           </widget>
          </item>
@@ -263,7 +286,7 @@
             <string>Modification time:</string>
            </property>
            <property name="alignment">
-            <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
+            <set>Qt::AlignmentFlag::AlignRight|Qt::AlignmentFlag::AlignTrailing|Qt::AlignmentFlag::AlignVCenter</set>
            </property>
           </widget>
          </item>
@@ -278,13 +301,10 @@
        </item>
        <item>
         <layout class="QGridLayout" name="gridLayout">
-         <item row="0" column="0">
-          <widget class="QPushButton" name="btnDeleteAnyway">
+         <item row="1" column="1">
+          <widget class="QPushButton" name="btnSkipAllDeletion">
            <property name="text">
-            <string>Delete Anyway</string>
-           </property>
-           <property name="default">
-            <bool>true</bool>
+            <string>Skip All</string>
            </property>
           </widget>
          </item>
@@ -298,17 +318,20 @@
            </property>
           </widget>
          </item>
+         <item row="0" column="0">
+          <widget class="QPushButton" name="btnDeleteAnyway">
+           <property name="text">
+            <string>Delete Anyway</string>
+           </property>
+           <property name="default">
+            <bool>true</bool>
+           </property>
+          </widget>
+         </item>
          <item row="1" column="0">
           <widget class="QPushButton" name="btnSkipDeletion">
            <property name="text">
             <string>Skip</string>
-           </property>
-          </widget>
-         </item>
-         <item row="1" column="1">
-          <widget class="QPushButton" name="btnSkipAllDeletion">
-           <property name="text">
-            <string>Skip All</string>
            </property>
           </widget>
          </item>
@@ -327,6 +350,27 @@
    </item>
   </layout>
  </widget>
+ <customwidgets>
+  <customwidget>
+   <class>CLabelMidElision</class>
+   <extends>QLabel</extends>
+   <header>widgets/clabelmidelision.h</header>
+  </customwidget>
+ </customwidgets>
+ <tabstops>
+  <tabstop>btnOverwriteAll</tabstop>
+  <tabstop>btnRename</tabstop>
+  <tabstop>btnSkip</tabstop>
+  <tabstop>btnSkipAll</tabstop>
+  <tabstop>btnRetry</tabstop>
+  <tabstop>btnOverwrite</tabstop>
+  <tabstop>btnCancel</tabstop>
+  <tabstop>btnSkipAllDeletion</tabstop>
+  <tabstop>btnDeleteAllAnyway</tabstop>
+  <tabstop>btnDeleteAnyway</tabstop>
+  <tabstop>btnSkipDeletion</tabstop>
+  <tabstop>btnCancelDeletion</tabstop>
+ </tabstops>
  <resources/>
  <connections/>
 </ui>

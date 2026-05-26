@@ -1,16 +1,24 @@
 #include "ctextviewerwindow.h"
 #include "ctexteditwithimagesupport.h"
 #include "cfinddialog.h"
+#include "clightningfastviewer.h"
 
 #include "widgets/cpersistentwindow.h"
+#include "qtcore_helpers/qt_helpers.hpp"
 
 #include "assert/advanced_assert.h"
 
 
 DISABLE_COMPILER_WARNINGS
+#include "3rdparty/diegoiast/qutepart-cpp/hl_factory.h"
+#include "3rdparty/diegoiast/qutepart-cpp/hl/syntax_highlighter.h"
+#include "3rdparty/diegoiast/qutepart-cpp/theme.h"
+
 #include <QApplication>
 #include <QActionGroup>
+#include <QDebug>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontMetrics>
 #include <QLabel>
@@ -19,211 +27,331 @@ DISABLE_COMPILER_WARNINGS
 #include <QRegularExpression>
 #include <QShortcut>
 #include <QStringBuilder>
+#include <QStyleHints>
 #include <QTextCodec>
 RESTORE_COMPILER_WARNINGS
 
+#include <algorithm>
 #include <type_traits>
+
+inline bool isNonAscii(char16_t c)
+{
+	if (c >= 32 && c <= 126)
+		return false;
+	return c != '\n' && c != '\r' && c != '\t';
+}
+
+inline qsizetype countNonAsciiChars(const QString& text)
+{
+	return (qsizetype)std::count_if(text.begin(), text.end(), [](QChar c) {
+		const auto code = c.unicode();
+		return isNonAscii(code);
+	});
+}
 
 CTextViewerWindow::CTextViewerWindow(QWidget* parent) noexcept :
 	CPluginWindow(parent)
 {
 	setupUi(this);
 
-	_textBrowser = new CTextEditWithImageSupport(this);
+	installEventFilter(new CPersistenceEnabler(QStringLiteral("Plugins/TextViewer/Window"), this, false));
 
-	{
-		QFont fixedFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-		QFontMetrics fm{fixedFont};
-		const qreal sizeReatio = fm.height() > 0 ? ((qreal)QFontMetrics{qApp->font()}.height() / (qreal)fm.height()) : 1.0;
-		fixedFont.setPointSizeF(fixedFont.pointSizeF() * sizeReatio);
-		_textBrowser->setFont(fixedFont);
-	}
-
-	installEventFilter(new CPersistenceEnabler(QStringLiteral("Plugins/TextViewer/Window"), this));
-
-	setCentralWidget(_textBrowser);
-	_textBrowser->setReadOnly(true);
-	_textBrowser->setUndoRedoEnabled(false);
-	_textBrowser->setTabStopDistance(static_cast<qreal>(4 * _textBrowser->fontMetrics().horizontalAdvance(' ')));
-	_textBrowser->setAcceptRichText(true);
-
-	assert_r(connect(actionOpen, &QAction::triggered, this, [this]() {
+	CR() = connect(actionOpen, &QAction::triggered, this, [this]() {
 		const QString fileName = QFileDialog::getOpenFileName(this);
 		if (!fileName.isEmpty())
 			loadTextFile(fileName);
-	}));
+	});
 
-	assert_r(connect(actionReload, &QAction::triggered, this, [this]() {
+	CR() = connect(actionReload, &QAction::triggered, this, [this]() {
 		loadTextFile(_sourceFilePath);
-	}));
-	assert_r(connect(actionClose, &QAction::triggered, this, &QDialog::close));
+	});
+	CR() = connect(actionClose, &QAction::triggered, this, &QDialog::close);
 
-	assert_r(connect(actionFind, &QAction::triggered, this, [this]() {
+	CR() = connect(actionFind, &QAction::triggered, this, [this]() {
 		setupFindDialog();
 		_findDialog->exec();
-	}));
-	assert_r(connect(actionFind_next, &QAction::triggered, this, &CTextViewerWindow::findNext));
+	});
+	CR() = connect(actionFind_next, &QAction::triggered, this, &CTextViewerWindow::findNext);
 
-	assert_r(connect(actionAuto_detect_encoding, &QAction::triggered, this, &CTextViewerWindow::asDetectedAutomatically));
-	assert_r(connect(actionASCII_Windows_1252, &QAction::triggered, this, &CTextViewerWindow::asAscii));
-	assert_r(connect(actionSystemLocale, &QAction::triggered, this, &CTextViewerWindow::asSystemDefault));
-	assert_r(connect(actionUTF_8, &QAction::triggered, this, &CTextViewerWindow::asUtf8));
-	assert_r(connect(actionUTF_16, &QAction::triggered, this, &CTextViewerWindow::asUtf16));
-	assert_r(connect(actionHTML, &QAction::triggered, this, &CTextViewerWindow::asHtml));
-	assert_r(connect(actionMarkdown, &QAction::triggered, this, &CTextViewerWindow::asMarkdown));
+	CR() = connect(actionAuto_detect_encoding, &QAction::triggered, this, [this]{
+		const std::optional<QByteArray> textData = readFileAndReportErrors();
+		if (textData)
+			asDetectedAutomatically(*textData, _currentMode == Mode::Lightning);
+	});
+	CR() = connect(actionASCII_Windows_1252, &QAction::triggered, this, [this] {
+		const std::optional<QByteArray> textData = readFileAndReportErrors();
+		if (textData)
+			asAscii(*textData, _currentMode == Mode::Lightning);
+	});
+	CR() = connect(actionSystemLocale, &QAction::triggered, this, [this] {
+		const std::optional<QByteArray> textData = readFileAndReportErrors();
+		if (textData)
+			asSystemDefault(*textData, _currentMode == Mode::Lightning);
+	});
+	connect(actionUTF_8, &QAction::triggered, this, [this] {
+		const std::optional<QByteArray> textData = readFileAndReportErrors();
+		if (textData)
+			asUtf8(*textData, _currentMode == Mode::Lightning);
+	});
+	CR() = connect(actionUTF_16, &QAction::triggered, this, [this] {
+		const std::optional<QByteArray> textData = readFileAndReportErrors();
+		if (textData)
+			asUtf16(*textData, _currentMode == Mode::Lightning);
+	});
+	CR() = connect(actionHTML, &QAction::triggered, this, [this] {
+		const std::optional<QByteArray> textData = readFileAndReportErrors();
+		if (textData)
+			asHtml(*textData);
+	});
+	CR() = connect(actionMarkdown, &QAction::triggered, this, [this] {
+		const std::optional<QByteArray> textData = readFileAndReportErrors();
+		if (textData)
+			asMarkdown(*textData);
+	});
+	CR() = connect(actionHex, &QAction::triggered, this, [this] {
+		const std::optional<QByteArray> textData = readFileAndReportErrors();
+		if (textData)
+			asHexFast(*textData);
+	});
 
 	QActionGroup * group = new QActionGroup(this);
+	group->setExclusive(true);
 	group->addAction(actionASCII_Windows_1252);
 	group->addAction(actionSystemLocale);
 	group->addAction(actionUTF_8);
 	group->addAction(actionUTF_16);
 	group->addAction(actionHTML);
 	group->addAction(actionMarkdown);
+	group->addAction(actionHex);
 
-	assert_r(connect(actionLine_wrap, &QAction::triggered, this, &CTextViewerWindow::setLineWrap));
+	CR() = connect(actionLine_wrap, &QAction::triggered, this, &CTextViewerWindow::setLineWrap);
 	actionLine_wrap->setChecked(true); // Wrap by default
 
-	auto* escScut = new QShortcut(QKeySequence(QStringLiteral("Esc")), this, SLOT(close()));
-	assert_r(connect(this, &QObject::destroyed, escScut, &QShortcut::deleteLater));
+	auto* escScut = new QShortcut(QKeySequence("Esc"), this, SLOT(close()));
+	CR() = connect(this, &QObject::destroyed, escScut, &QShortcut::deleteLater);
 
 	_encodingLabel = new QLabel(this);
-	QMainWindow::statusBar()->addWidget(_encodingLabel);
+	_contentTypeLabel = new QLabel(this);
+	_infoLabel = new QLabel(this);
+	_encodingLabel->setContentsMargins(4, 0, 4, 0);
+	_contentTypeLabel->setContentsMargins(4, 0, 4, 0);
+	_infoLabel->setContentsMargins(4, 0, 4, 0);
+
+	auto* status = Ui::CTextViewerWindow::statusBar;
+	status->addWidget(_encodingLabel);
+	status->addWidget(_contentTypeLabel);
+	status->addWidget(_infoLabel);
+
+	_infoLabel->setVisible(false);
 }
+
+CTextViewerWindow::~CTextViewerWindow() = default;
 
 bool CTextViewerWindow::loadTextFile(const QString& file)
 {
-	setWindowTitle(file);
+	QFileInfo fi(file);
+	setWindowTitle(fi.fileName() + " [" + fi.path() + "]");
+
 	_sourceFilePath = file;
 
-	const QString fileType = QMimeDatabase().mimeTypeForFile(_sourceFilePath, QMimeDatabase::MatchContent).name();
+	_mimeType = QMimeDatabase().mimeTypeForFile(_sourceFilePath, QMimeDatabase::MatchContent).name();
 
 	try
 	{
-		if (_sourceFilePath.endsWith(QStringLiteral(".htm"), Qt::CaseInsensitive) || _sourceFilePath.endsWith(QStringLiteral(".html"), Qt::CaseInsensitive))
-			return asHtml();
-		else if (_sourceFilePath.endsWith(".md", Qt::CaseInsensitive))
-			return asMarkdown();
-		else if (fileType.contains(QStringLiteral("text")) || fileType.isEmpty())
-			return asDetectedAutomatically();
+		const std::optional<QByteArray> textData = readFileAndReportErrors();
+		if (!textData)
+			return false;
+
+		const auto dataSize = textData->size();
+		const bool useFastMode = dataSize > 1'000'000;
+		if (useFastMode)
+			return asAscii(*textData, useFastMode);
+
+		if (!useFastMode && (_sourceFilePath.endsWith(QStringLiteral(".htm"), Qt::CaseInsensitive) || _sourceFilePath.endsWith(QStringLiteral(".html"), Qt::CaseInsensitive)))
+			return asHtml(*textData);
+		else if (_sourceFilePath.endsWith(".md", Qt::CaseInsensitive) && !useFastMode)
+			return asMarkdown(*textData);
+		else if (!useFastMode && (_mimeType.contains("text") || _mimeType.isEmpty() || _mimeType.contains("octet-stream")))
+			return asDetectedAutomatically(*textData, useFastMode);
+		else if (asUtf8(*textData, useFastMode))
+			return true;
 		else
-			return asAscii();
+			return asAscii(*textData, useFastMode);
 	}
 	catch (const std::bad_alloc&)
 	{
-		QMessageBox::warning(this, tr("File is too large"), tr("The text is too large to display"));
+		QMessageBox::warning(this, tr("File is too large"), tr("The file is too large to handle."));
 		return false;
 	}
 }
 
-bool CTextViewerWindow::asDetectedAutomatically()
+bool CTextViewerWindow::asDetectedAutomatically(const QByteArray& fileData, bool useFastMode)
 {
-	const std::optional<QByteArray> textData = readFileAndReportErrors();
-	if (!textData)
-		return false;
+	const auto result = decodeText(fileData);
+	if (result && !result->text.isEmpty())
+	{
+		if (useFastMode)
+		{
+			// Use the fast plain text mode
+			setMode(Mode::Lightning);
+			_lightningViewer->setText(result->text);
+		}
+		else
+		{
+			setMode(Mode::Full);
+			setTextAndApplyHighlighter(result->text);
+		}
 
-	const auto result = decodeText(*textData);
-	if (!result || result->text.isEmpty())
-		return asSystemDefault();
+		encodingChanged(result->encoding, result->language);
+		// Guess which matching encoding could be marked as selected in the menu
+		if (result->encoding.compare("utf-8", Qt::CaseInsensitive) == 0)
+			actionUTF_8->setChecked(true);
+		else if (result->encoding.compare("utf-16", Qt::CaseInsensitive) == 0)
+			actionUTF_16->setChecked(true);
+		else if (result->encoding.contains("1251") || result->encoding.contains("1252"))
+			actionASCII_Windows_1252->setChecked(true);
+		else if (const auto systemCodecName = QTextCodec::codecForLocale()->name(); result->encoding.compare(systemCodecName, Qt::CaseInsensitive) == 0)
+			actionSystemLocale->setChecked(true);
+		return true;
+	}
 
-	encodingChanged(result->encoding, result->language);
-	_textBrowser->setPlainText(result->text);
-	return true;
+	if (asSystemDefault(fileData, useFastMode))
+		return true;
+	else
+		return asAscii(fileData, useFastMode);
 }
 
-bool CTextViewerWindow::asSystemDefault()
+bool CTextViewerWindow::asSystemDefault(const QByteArray& fileData, bool useFastMode)
 {
 	QTextCodec * codec = QTextCodec::codecForLocale();
 	if (!codec)
 		return false;
 
-	const std::optional<QByteArray> textData = readFileAndReportErrors();
-	if (!textData)
-		return false;
+	const QString text = codec->toUnicode(fileData);
+	if (useFastMode)
+	{
+		setMode(Mode::Lightning);
+		_lightningViewer->setText(text);
+	}
+	else
+	{
+		setMode(Mode::Full);
+		setTextAndApplyHighlighter(text);
+	}
 
-	_textBrowser->setPlainText(codec->toUnicode(*textData));
 	encodingChanged(codec->name());
 	actionSystemLocale->setChecked(true);
 
 	return true;
 }
 
-bool CTextViewerWindow::asAscii()
+bool CTextViewerWindow::asAscii(const QByteArray& fileData, bool useFastMode)
 {
-	QTextCodec* codec = QTextCodec::codecForName("Windows-1252");
-	if (!codec)
-		return false;
+	const QString text = QString::fromLatin1(fileData);
+	if (useFastMode)
+	{
+		setMode(Mode::Lightning);
+		_lightningViewer->setText(text);
+	}
+	else
+	{
+		setMode(Mode::Full);
+		setTextAndApplyHighlighter(text);
+	}
 
-	const std::optional<QByteArray> textData = readFileAndReportErrors();
-	if (!textData)
-		return false;
-
-	_textBrowser->setPlainText(codec->toUnicode(*textData));
-	encodingChanged(codec->name());
+	encodingChanged("ASCII");
 	actionASCII_Windows_1252->setChecked(true);
 
 	return true;
 }
 
-bool CTextViewerWindow::asUtf8()
+bool CTextViewerWindow::asUtf8(const QByteArray& fileData, bool useFastMode)
 {
-	const std::optional<QByteArray> textData = readFileAndReportErrors();
-	if (!textData)
+	QTextCodec* codec = QTextCodec::codecForName("UTF-8");
+	if (!codec)
 		return false;
 
+	QTextCodec::ConverterState state;
+	QString text = codec->toUnicode(fileData.constData(), (int)fileData.size(), &state);
+	if (state.invalidChars > 0)
+		return false;
+
+	if (useFastMode)
+	{
+		setMode(Mode::Lightning);
+		_lightningViewer->setText(text);
+	}
+	else
+	{
+		setMode(Mode::Full);
+		setTextAndApplyHighlighter(text);
+	}
+
 	encodingChanged("UTF-8");
-	_textBrowser->setPlainText(QString::fromUtf8(*textData));
 	actionUTF_8->setChecked(true);
 
 	return true;
 }
 
-bool CTextViewerWindow::asUtf16()
+bool CTextViewerWindow::asUtf16(const QByteArray& fileData, bool useFastMode)
 {
-	const std::optional<QByteArray> textData = readFileAndReportErrors();
-	if (!textData)
-		return false;
-
 	encodingChanged("UTF-16");
 	static_assert (std::is_trivially_copyable_v<QChar>);
-	QString text;
-	text.resize(textData->size() / 2 + 1, QChar{'\0'});
-	::memcpy(text.data(), textData->constData(), static_cast<size_t>(textData->size()));
-	_textBrowser->setPlainText(text);
+	
+	const QString text = QString::fromUtf16(reinterpret_cast<const char16_t*>(fileData.constData()), fileData.size() / 2);
+	if (useFastMode)
+	{
+		setMode(Mode::Lightning);
+		_lightningViewer->setText(text);
+	}
+	else
+	{
+		setMode(Mode::Full);
+		setTextAndApplyHighlighter(text);
+	}
+
 	actionUTF_16->setChecked(true);
 
 	return true;
 }
 
-bool CTextViewerWindow::asHtml()
+bool CTextViewerWindow::asHtml(const QByteArray& fileData)
 {
-	const std::optional<QByteArray> textData = readFileAndReportErrors();
-	if (!textData)
-		return false;
-
-	const auto result = decodeText(*textData);
+	const auto result = decodeText(fileData);
 	if (!result || result->text.isEmpty())
 		return false;
 
-	_textBrowser->setHtml(result->text);
+	resetHighlighter();
+	setMode(Mode::Full);
+	_textView->setHtml(result->text);
+	actionHTML->setChecked(true);
 	return true;
 }
 
-bool CTextViewerWindow::asMarkdown()
+bool CTextViewerWindow::asMarkdown(const QByteArray& fileData)
 {
-	const std::optional<QByteArray> textData = readFileAndReportErrors();
-	if (!textData)
-		return false;
-
-	const auto result = decodeText(*textData);
+	const auto result = decodeText(fileData);
 	if (!result || result->text.isEmpty())
 		return false;
 
+	resetHighlighter();
 	encodingChanged(result->encoding, result->language);
-	_textBrowser->setMarkdown(result->text);
+	setMode(Mode::Full);
+	_textView->setMarkdown(result->text);
+	actionMarkdown->setChecked(true);
 	return true;
 }
 
-std::optional<QByteArray> CTextViewerWindow::readFileAndReportErrors()
+bool CTextViewerWindow::asHexFast(const QByteArray& fileData)
+{
+	setMode(Mode::Lightning);
+	_lightningViewer->setData(fileData);
+	encodingChanged(tr("none - viewing raw data"));
+	actionHex->setChecked(true);
+	return true;
+}
+
+std::optional<QByteArray> CTextViewerWindow::readFileAndReportErrors() const
 {
 	QByteArray textData;
 	if (!readSource(textData))
@@ -237,6 +365,10 @@ std::optional<QByteArray> CTextViewerWindow::readFileAndReportErrors()
 
 std::optional<CTextEncodingDetector::DecodedText> CTextViewerWindow::decodeText(const QByteArray& textData)
 {
+	auto result = CTextEncodingDetector::decode(textData);
+	if (!result.text.isEmpty())
+		return result;
+
 	QTextCodec::ConverterState state;
 	QTextCodec *codec = QTextCodec::codecForName("UTF-8");
 	if (!codec)
@@ -245,10 +377,6 @@ std::optional<CTextEncodingDetector::DecodedText> CTextViewerWindow::decodeText(
 	QString text = codec->toUnicode(textData.constData(), (int)textData.size(), &state);
 	if (state.invalidChars > 0)
 	{
-		auto result = CTextEncodingDetector::decode(textData);
-		if (!result.text.isEmpty())
-			return result;
-
 		codec = QTextCodec::codecForLocale();
 		if (!codec)
 			return {};
@@ -267,8 +395,11 @@ std::optional<CTextEncodingDetector::DecodedText> CTextViewerWindow::decodeText(
 void CTextViewerWindow::find()
 {
 	setupFindDialog();
+	if (_textView)
+		_textView->moveCursor(_findDialog->searchBackwards() ? QTextCursor::End : QTextCursor::Start);
+	else if (_lightningViewer)
+		_lightningViewer->moveCursor(_findDialog->searchBackwards() ? QTextCursor::End : QTextCursor::Start);
 
-	_textBrowser->moveCursor(_findDialog->searchBackwards() ? QTextCursor::End : QTextCursor::Start);
 	findNext();
 }
 
@@ -288,16 +419,25 @@ void CTextViewerWindow::findNext()
 	if (_findDialog->wholeWords())
 		flags |= QTextDocument::FindWholeWords;
 
-	const QTextCursor startCursor = _textBrowser->textCursor();
+	int initialPosition = 0;
+	if (_textView)
+		initialPosition = _textView->textCursor().isNull() ? -1 : _textView->textCursor().position();
+	else
+		initialPosition = _lightningViewer->selectionStart();
+
+	const auto run_search = [this](auto&& expression, auto&& flags) -> bool {
+		return _textView ? _textView->find(expression, flags) : _lightningViewer->find(expression, flags);
+	};
+
 	bool found = false;
 	if (_findDialog->regex())
-		found = _textBrowser->find(QRegularExpression(_findDialog->searchExpression()), flags);
+		found = run_search(QRegularExpression(_findDialog->searchExpression()), flags);
 	else
-		found = _textBrowser->find(_findDialog->searchExpression(), flags);
+		found = run_search(_findDialog->searchExpression(), flags);
 
-	if(!found && (startCursor.isNull() || startCursor.position() == 0))
+	if (!found && (initialPosition == -1 || initialPosition == 0))
 		QMessageBox::information(this, tr("Not found"), tr("Expression \"%1\" not found").arg(expression));
-	else if (!found && startCursor.position() > 0)
+	else if (!found && initialPosition > 0)
 	{
 		if (QMessageBox::question(this, tr("Not found"), _findDialog->searchBackwards() ? tr("Beginning of file reached, do you want to restart search from the end?") : tr("End of file reached, do you want to restart search from the top?")) == QMessageBox::Yes)
 			find();
@@ -329,7 +469,10 @@ void CTextViewerWindow::encodingChanged(const QString& encoding, const QString& 
 
 void CTextViewerWindow::setLineWrap(bool wrap)
 {
-	_textBrowser->setWordWrapMode(wrap ? QTextOption::WrapAtWordBoundaryOrAnywhere : QTextOption::NoWrap);
+	if (_textView)
+		_textView->setWordWrapMode(wrap ? QTextOption::WrapAtWordBoundaryOrAnywhere : QTextOption::NoWrap);
+	if (_lightningViewer)
+		_lightningViewer->setWordWrap(wrap);
 }
 
 void CTextViewerWindow::setupFindDialog()
@@ -338,6 +481,97 @@ void CTextViewerWindow::setupFindDialog()
 		return;
 
 	_findDialog = new CFindDialog(this, QStringLiteral("Plugins/TextViewer/Find/"));
-	assert_r(connect(_findDialog, &CFindDialog::find, this, &CTextViewerWindow::find));
-	assert_r(connect(_findDialog, &CFindDialog::findNext, this, &CTextViewerWindow::findNext));
+	CR() = connect(_findDialog, &CFindDialog::find, this, &CTextViewerWindow::find);
+	CR() = connect(_findDialog, &CFindDialog::findNext, this, &CTextViewerWindow::findNext);
+}
+
+void CTextViewerWindow::setMode(Mode mode)
+{
+	static const auto setFixedFont = [](QWidget& w) {
+		QFont fixedFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+		QFontMetrics fm{ fixedFont };
+		const qreal sizeReatio = fm.height() > 0 ? ((qreal)QFontMetrics { qApp->font() }.height() / (qreal)fm.height()) : 1.0;
+		fixedFont.setPointSizeF(fixedFont.pointSizeF() * sizeReatio);
+		w.setFont(fixedFont);
+	};
+
+	_currentMode = mode;
+	if (mode == Mode::Full)
+	{
+		_lightningViewer.reset();
+		if (!_textView)
+		{
+			_textView = std::make_unique<CTextEditWithImageSupport>(this);
+			_textView->setReadOnly(true);
+			_textView->setUndoRedoEnabled(false);
+			_textView->setTabStopDistance(static_cast<qreal>(4 * _textView->fontMetrics().horizontalAdvance(' ')));
+			_textView->setAcceptRichText(true);
+
+			setFixedFont(*_textView);
+			setCentralWidget(_textView.get());
+		}
+
+		_infoLabel->setVisible(false);
+	}
+	else
+	{
+		resetHighlighter();
+		_textView.reset();
+		updateContentTypeLabel();
+
+		if (!_lightningViewer)
+		{
+			_lightningViewer = std::make_unique<CLightningFastViewerWidget>(this);
+			setFixedFont(*_lightningViewer);
+			setCentralWidget(_lightningViewer.get());
+		}
+
+		_infoLabel->setText(tr("FAST MODE! Encoding detection didn't run, you can trigger it manually"));
+		_infoLabel->setVisible(true);
+	}
+
+	// Apply line wrap setting
+	setLineWrap(actionLine_wrap->isChecked());
+}
+
+void CTextViewerWindow::setTextAndApplyHighlighter(const QString& text)
+{
+	if (const auto size = text.size(); size < 1'000'000 && countNonAsciiChars(text) < size / 10)
+	{
+		const QString langId = Qutepart::chooseLanguageXmlFileName(_mimeType, QString(), _sourceFilePath, text.left(100));
+		qInfo() << "Language detected:" << langId;
+
+		resetHighlighter();
+		_highlighter = static_cast<Qutepart::SyntaxHighlighter*>(Qutepart::makeHighlighter(_textView->document(), langId));
+		if (_highlighter)
+		{
+			_theme = std::make_unique<Qutepart::Theme>();
+			QStyleHints* styleHints = QApplication::styleHints();
+			_theme->loadTheme(styleHints && styleHints->colorScheme() == Qt::ColorScheme::Dark ? ":/qutepart/themes/monokai.theme" : ":/qutepart/themes/homunculus.theme");
+			_highlighter->setTheme(_theme.get());
+		}
+	}
+
+	updateContentTypeLabel();
+	_textView->setPlainText(text);
+}
+
+void CTextViewerWindow::resetHighlighter()
+{
+	if (!_highlighter)
+		return;
+
+	_highlighter->setDocument(nullptr);
+	delete _highlighter;
+	_highlighter = nullptr;
+	_theme.reset();
+}
+
+void CTextViewerWindow::updateContentTypeLabel()
+{
+	QString format = _highlighter ? _highlighter->languageName() : QString{};
+	if (format.isEmpty())
+		format = _mimeType;
+
+	_contentTypeLabel->setText(tr("Content format: ") + format);
 }

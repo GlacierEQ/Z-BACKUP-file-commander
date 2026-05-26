@@ -14,7 +14,7 @@ RESTORE_COMPILER_WARNINGS
 class CImageViewerWidget final : public QWidget
 {
 public:
-	explicit CImageViewerWidget(QWidget *parent = nullptr) noexcept;
+	using QWidget::QWidget;
 
 public:
 	bool displayImage(const QImage& image);
@@ -29,11 +29,22 @@ public:
 
 protected:
 	void paintEvent(QPaintEvent* e) override;
+	void wheelEvent(QWheelEvent* e) override;
+	void mousePressEvent(QMouseEvent* e) override;
+	void mouseMoveEvent(QMouseEvent* e) override;
+	void mouseReleaseEvent(QMouseEvent* e) override;
 
 private:
 	QImage _sourceImage;
-	QImage _scaledImage;
+	QImage _displayImage;
+	size_t _cacheKey = 0;
 
 	QString _currentImageFormat;
 	qint64 _currentImageFileSize = 0;
+
+	qreal _zoom = 1.0;
+	QPointF _imageCenterUv;
+	QPointF _panStartCenterUv;
+	QPoint _panStartMousePos;
+	bool _isPanning = false;
 };

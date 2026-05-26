@@ -1,6 +1,7 @@
 #include "cfilelistview.h"
 #include "../columns.h"
 #include "delegate/cfilelistitemdelegate.h"
+#include "cfocusframestyle.h"
 
 #include "assert/advanced_assert.h"
 #include "math/math.hpp"
@@ -13,16 +14,11 @@ DISABLE_COMPILER_WARNINGS
 #include <QHeaderView>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QStyleHints>
 #include <QTimer>
 RESTORE_COMPILER_WARNINGS
 
 #include <array>
-#include <time.h>
-#include <set>
-
-#if defined __linux__ || defined __APPLE__
-#include "cfocusframestyle.h"
-#endif
 
 CFileListView::CFileListView(QWidget *parent) :
 	QTreeView(parent)
@@ -45,9 +41,21 @@ CFileListView::CFileListView(QWidget *parent) :
 
 	headerView->installEventFilter(this);
 
-#if defined __linux__ || defined __APPLE__
-	setStyle(new CFocusFrameStyle);
+	// TODO: QProxyStyle?
+#ifdef _WIN32
+	setStyle(new NoHoverHighlightStyle<CProxyStyle>);
+#elif defined __linux__ || defined __APPLE__
+	setStyle(new NoHoverHighlightStyle<CFocusFrameStyle>);
 #endif
+
+	connect(QApplication::styleHints(), &QStyleHints::colorSchemeChanged, this, [this]() {
+		QMetaObject::invokeMethod(this, [this]() {
+			style()->unpolish(this);
+			style()->unpolish(header());
+			style()->polish(this);
+			style()->polish(header());
+		}, Qt::QueuedConnection);
+	});
 }
 
 void CFileListView::addEventObserver(FileListViewEventObserver* observer)
@@ -80,27 +88,6 @@ void CFileListView::moveCursorToItem(const QModelIndex& index, bool invertSelect
 	}
 }
 
-// Header management
-void CFileListView::saveHeaderState()
-{
-	if (header())
-	{
-		_headerGeometry = header()->saveGeometry();
-		_headerState    = header()->saveState();
-	}
-}
-
-void CFileListView::restoreHeaderState()
-{
-	QHeaderView * headerView = header();
-	assert_and_return_r(headerView, );
-
-	if (!_headerGeometry.isEmpty())
-		headerView->restoreGeometry(_headerGeometry);
-	if (!_headerState.isEmpty())
-		headerView->restoreState(_headerState);
-}
-
 void CFileListView::invertSelection()
 {
 	QItemSelection allItems(model()->index(0, 0), model()->index(model()->rowCount() - 1, 0));
@@ -111,11 +98,16 @@ void CFileListView::modelAboutToBeReset()
 {
 	_currentItemBeforeMouseClick = QModelIndex();
 	_singleMouseClickValid = false;
-	if (_bHeaderAdjustmentRequired)
+
+	if (_bHeaderAdjustmentRequired) [[unlikely]]
 	{
 		_bHeaderAdjustmentRequired = false;
-		for (int i = 0; i < model()->columnCount(); ++i)
-			resizeColumnToContents(i);
+		static constexpr float RelativeColumnSize[NumberOfColumns] = { 0.52f, 0.135f, 0.143f, 0.2f }; // Relative sizes of columns: Name, Ext, Size, Date
+		assert_and_return_r(model()->columnCount() == NumberOfColumns, );
+		for (int i = 0; i < NumberOfColumns; ++i)
+		{
+			header()->resizeSection(i, Math::round<int>((float)header()->width() * RelativeColumnSize[i]));
+		}
 
 		sortByColumn(ExtColumn, Qt::AscendingOrder);
 	}

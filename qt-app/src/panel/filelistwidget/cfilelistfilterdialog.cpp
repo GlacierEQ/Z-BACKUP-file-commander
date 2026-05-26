@@ -1,65 +1,59 @@
 #include "cfilelistfilterdialog.h"
+#include "assert/advanced_assert.h"
 
 DISABLE_COMPILER_WARNINGS
-#include "ui_cfilelistfilterdialog.h"
-
 #include <QKeyEvent>
+#include <QResizeEvent>
 #include <QShortcut>
-#include <QTimer>
 RESTORE_COMPILER_WARNINGS
 
 CFileListFilterDialog::CFileListFilterDialog(QWidget *parent) :
-	QDialog(parent, Qt::CustomizeWindowHint | Qt::NoDropShadowWindowHint | Qt::FramelessWindowHint),
-	ui(new Ui::CFileListFilterDialog)
+	QLineEdit(parent)
 {
-	ui->setupUi(this);
+	_escShortcut = new QShortcut(QKeySequence("Esc"), parent, this, [this] {
+			_escShortcut->setEnabled(false);
+			setVisible(false);
+			emit filterTextConfirmed(QString{});
+		}
+	, Qt::WidgetWithChildrenShortcut);
 
-	_escShortcut = new QShortcut(QKeySequence("Esc"), parent, this, &CFileListFilterDialog::close, Qt::WidgetWithChildrenShortcut);
 	_escShortcut->setEnabled(false);
+	setVisible(false);
 
-	ui->_lineEdit->installEventFilter(this);
-}
-
-CFileListFilterDialog::~CFileListFilterDialog()
-{
-	delete ui;
+	assert_r(connect(this, &QLineEdit::textEdited, this, &CFileListFilterDialog::filterTextEdited));
 }
 
 void CFileListFilterDialog::showAt(const QPoint & bottomLeft)
 {
-	setGeometry(QRect(parentWidget()->mapToGlobal(QPoint(bottomLeft.x(), bottomLeft.y()-height())), size()));
-	show();
+	setVisible(true);
+	move(bottomLeft.x(), bottomLeft.y() - height());
 
 	_escShortcut->setEnabled(true);
-
-	QTimer::singleShot(0, ui->_lineEdit, [this] {
-		ui->_lineEdit->setFocus();
-		ui->_lineEdit->selectAll();
-	});
-
-	QTimer::singleShot(15, this, [this] {
-		emit filterTextChanged(ui->_lineEdit->text());
-	});
+	raise();
+	setFocus();
+	selectAll();
 }
 
-void CFileListFilterDialog::hideEvent(QHideEvent* e)
+void CFileListFilterDialog::keyPressEvent(QKeyEvent* event)
 {
-	_escShortcut->setEnabled(false);
+	if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)
+	{
+		emit filterTextConfirmed(text());
+		// consume the event
+		event->accept();
+		return;
+	}
 
-	emit filterTextChanged(QString{});
-	QDialog::hideEvent(e);
+	QLineEdit::keyPressEvent(event);
 }
 
 bool CFileListFilterDialog::eventFilter(QObject* watched, QEvent* event)
 {
-	if (event->type() == QEvent::KeyPress)
+	if (event->type() == QEvent::Resize)
 	{
-		QKeyEvent* ke = static_cast<QKeyEvent*>(event);
-		if (ke->key() == Qt::Key_Return)
-		{
-			emit filterTextChanged(ui->_lineEdit->text());
-		}
+		const auto newSize = static_cast<QResizeEvent*>(event)->size();
+		move(0, newSize.height() - height());
 	}
 
-	return QDialog::eventFilter(watched, event);
+	return QLineEdit::eventFilter(watched, event);
 }

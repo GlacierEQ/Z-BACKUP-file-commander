@@ -6,7 +6,11 @@ greaterThan(QT_MAJOR_VERSION, 5) {
 	QT += core5compat
 }
 
-CONFIG += strict_c++ c++2b
+CONFIG += strict_c++
+CONFIG -= flat
+
+include(../../../global.pri)
+include(3rdparty/diegoiast/qutepart-cpp/syntaxhighlighter.pri)
 
 mac* | linux* | freebsd{
 	CONFIG(release, debug|release):CONFIG *= Release optimize_full
@@ -76,17 +80,20 @@ INCLUDEPATH += \
 	../../../qtutils \
 	../../../cpputils \
 	../../../cpp-template-utils \
+	../../../cpp-template-utils/3rdparty \ #stupid boost
 	../../../3rdparty \
 	../../../text-encoding-detector/text-encoding-detector/src \
 	$$PWD/src/
 
 HEADERS += \
+	src/clightningfastviewer.h \
 	src/ctexteditwithimagesupport.h \
 	src/ctextviewerplugin.h \
 	src/ctextviewerwindow.h \
 	src/cfinddialog.h
 
 SOURCES += \
+	src/clightningfastviewer.cpp \
 	src/ctexteditwithimagesupport.cpp \
 	src/ctextviewerplugin.cpp \
 	src/ctextviewerwindow.cpp \

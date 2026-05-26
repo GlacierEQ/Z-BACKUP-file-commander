@@ -1,7 +1,6 @@
 #include "cpanelwidget.h"
-#include "filelistwidget/cfilelistview.h"
+#include "filelistwidget/cfilelistfilterdialog.h"
 #include "filelistwidget/model/cfilelistmodel.h"
-#include "qflowlayout.h"
 #include "shell/cshell.h"
 #include "columns.h"
 #include "filelistwidget/model/cfilelistsortfilterproxymodel.h"
@@ -15,8 +14,11 @@
 #include "settings.h"
 #include "qtcore_helpers/qdatetime_helpers.hpp"
 #include "widgets/clineedit.h"
+#include "widgets/layouts/cflowlayout.h"
 
 #include "system/ctimeelapsed.h"
+
+#include <3rdparty/ankerl/unordered_dense.h>
 
 DISABLE_COMPILER_WARNINGS
 #include "ui_cpanelwidget.h"
@@ -29,21 +31,15 @@ DISABLE_COMPILER_WARNINGS
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPushButton>
+#include <QShortcut>
 #include <QWheelEvent>
 RESTORE_COMPILER_WARNINGS
 
 #include <assert.h>
-#include <unordered_set>
 
 CPanelWidget::CPanelWidget(QWidget *parent) noexcept :
 	QWidget(parent),
-	_filterDialog(this),
-	ui(new Ui::CPanelWidget),
-	_calcDirSizeShortcut(QKeySequence(Qt::Key_Space), this, SLOT(calcDirectorySize()), nullptr, Qt::WidgetWithChildrenShortcut),
-	_selectCurrentItemShortcut(QKeySequence(Qt::Key_Insert), this, SLOT(invertCurrentItemSelection()), nullptr, Qt::WidgetWithChildrenShortcut),
-	_copyShortcut(QKeySequence(QSL("Ctrl+C")), this, SLOT(copySelectionToClipboard()), nullptr, Qt::WidgetWithChildrenShortcut),
-	_cutShortcut(QKeySequence(QSL("Ctrl+X")), this, SLOT(cutSelectionToClipboard()), nullptr, Qt::WidgetWithChildrenShortcut),
-	_pasteShortcut(QKeySequence(QSL("Ctrl+V")), this, SLOT(pasteSelectionFromClipboard()), nullptr, Qt::WidgetWithChildrenShortcut)
+	ui(new Ui::CPanelWidget)
 {
 	ui->setupUi(this);
 
@@ -69,11 +65,21 @@ CPanelWidget::CPanelWidget(QWidget *parent) noexcept :
 	assert_r(connect(ui->_btnFavs, &QPushButton::clicked, this, [&]{showFavoriteLocationsMenu(mapToGlobal(ui->_btnFavs->geometry().bottomLeft()));}));
 	assert_r(connect(ui->_btnToRoot, &QToolButton::clicked, this, &CPanelWidget::toRoot));
 
-	assert_r(connect(&_filterDialog, &CFileListFilterDialog::filterTextChanged, this, &CPanelWidget::filterTextChanged));
+	_filterDialog = new CFileListFilterDialog(ui->_list);
+	assert_r(connect(_filterDialog, &CFileListFilterDialog::filterTextEdited, this, &CPanelWidget::filterTextEdited));
+	assert_r(connect(_filterDialog, &CFileListFilterDialog::filterTextConfirmed, this, &CPanelWidget::filterTextConfirmed));
+	ui->_list->installEventFilter(_filterDialog);
 
 	ui->_list->addEventObserver(this);
 
 	onSettingsChanged();
+
+	new QShortcut(QKeySequence(Qt::Key_Space), this, SLOT(onSpacePressed()), nullptr, Qt::WidgetWithChildrenShortcut);
+	new QShortcut(QKeySequence(Qt::Key_Insert), this, SLOT(invertCurrentItemSelection()), nullptr, Qt::WidgetWithChildrenShortcut);
+	new QShortcut(QKeySequence(QSL("Ctrl+C")), this, SLOT(copySelectionToClipboard()), nullptr, Qt::WidgetWithChildrenShortcut);
+	new QShortcut(QKeySequence(QSL("Ctrl+X")), this, SLOT(cutSelectionToClipboard()), nullptr, Qt::WidgetWithChildrenShortcut);
+	new QShortcut(QKeySequence(QSL("Ctrl+V")), this, SLOT(pasteSelectionFromClipboard()), nullptr, Qt::WidgetWithChildrenShortcut);
+	new QShortcut(QKeySequence(QSL("Ctrl+Shift+V")), this, [this] { pasteSelectionFromClipboard(true); }, Qt::WidgetWithChildrenShortcut);
 }
 
 CPanelWidget::~CPanelWidget() noexcept
@@ -175,7 +181,7 @@ void CPanelWidget::fillFromList(FileListRefreshCause operation)
 
 	const QString previousFolder = _directoryCurrentlyBeingDisplayed;
 	const QModelIndex previousCurrentIndex = _selectionModel->currentIndex();
-	
+
 	_model->onPanelContentsChanged(_controller->panel(_panelPosition).itemHashes());
 
 	auto indexUnderCursor = _sortModel->index(0, 0);
@@ -210,7 +216,7 @@ void CPanelWidget::fillFromList(FileListRefreshCause operation)
 void CPanelWidget::fillFromPanel(const CPanel &panel, FileListRefreshCause operation)
 {
 	const auto previousSelection = selectedItemsHashes(true);
-	std::unordered_set<qulonglong> selectedItemsHashes; // For fast search
+	ankerl::unordered_dense::set<qulonglong> selectedItemsHashes; // For fast search
 	for (const auto slectedItemHash: previousSelection)
 		selectedItemsHashes.insert(slectedItemHash);
 
@@ -286,7 +292,7 @@ void CPanelWidget::showContextMenuForDisk(QPoint pos)
 #endif
 }
 
-void CPanelWidget::calcDirectorySize()
+void CPanelWidget::onSpacePressed()
 {
 	const QModelIndex itemIndex = _selectionModel->currentIndex();
 	if (itemIndex.isValid())
@@ -428,7 +434,7 @@ void CPanelWidget::toRoot()
 void CPanelWidget::showFavoriteLocationsMenu(QPoint pos)
 {
 	QMenu menu;
-	std::function<void(QMenu *, std::list<CLocationsCollection>&)> createMenus = [this, &createMenus](QMenu * parentMenu, std::list<CLocationsCollection>& locations)
+	std::function<void(QMenu *, std::vector<CLocationsCollection>&)> createMenus = [this, &createMenus](QMenu * parentMenu, std::vector<CLocationsCollection>& locations)
 	{
 		for (auto& item: locations)
 		{
@@ -520,12 +526,21 @@ void CPanelWidget::fileListViewKeyPressed(const QString& /*keyText*/, int key, Q
 
 void CPanelWidget::showFilterEditor()
 {
-	_filterDialog.showAt(ui->_list->geometry().bottomLeft());
+	_filterDialog->showAt(QPoint{ 0, ui->_list->height() });
+	filterTextEdited(_filterDialog->text());
 }
 
-void CPanelWidget::filterTextChanged(const QString& filterText)
+void CPanelWidget::filterTextEdited(const QString& filterText)
+{
+	if (_sortModel->rowCount() < 1000)
+		_sortModel->setFilterWildcard(filterText);
+}
+
+void CPanelWidget::filterTextConfirmed(const QString& filterText)
 {
 	_sortModel->setFilterWildcard(filterText);
+	raise();
+	ui->_list->setFocus();
 }
 
 void CPanelWidget::copySelectionToClipboard() const
@@ -596,15 +611,15 @@ void CPanelWidget::cutSelectionToClipboard() const
 #endif
 }
 
-void CPanelWidget::pasteSelectionFromClipboard()
+void CPanelWidget::pasteSelectionFromClipboard(bool specialPaste)
 {
 	QClipboard * clipBoard = QApplication::clipboard();
 	// If the clipboard contains an image (not a file), paste it into a file
 	if (clipBoard && clipBoard->mimeData()->hasImage())
 	{
 		QImage image = qvariant_cast<QImage>(clipBoard->mimeData()->imageData());
-		if (!image.isNull())
-			assert_r(pasteImage(image));
+		assert_r(pasteImage(image, specialPaste));
+		return;
 	}
 
 #ifndef _WIN32
@@ -622,8 +637,10 @@ void CPanelWidget::pasteSelectionFromClipboard()
 #endif
 }
 
-void CPanelWidget::pathFromHistoryActivated(const QString& path)
+void CPanelWidget::pathFromHistoryActivated(QString path)
 {
+	path.remove('\"');
+
 	const CFileSystemObject processedPath(path); // Needed for expanding environment variables in the path
 	ui->_list->setFocus();
 	if (_controller->setPath(_panelPosition, processedPath.fullAbsolutePath(), refreshCauseOther) == FileOperationResultCode::DirNotAccessible)
@@ -708,9 +725,9 @@ void CPanelWidget::volumesChanged(const std::vector<VolumeInfo>& drives, Panel p
 	if (!ui->_driveButtonsWidget->layout())
 	{
 #ifdef _WIN32
-		auto* flowLayout = new(std::nothrow) FlowLayout(ui->_driveButtonsWidget, 0, 0, 0);
+		auto* flowLayout = new CFlowLayout(ui->_driveButtonsWidget, 0, 0, 0);
 #else
-		auto* flowLayout = new(std::nothrow) FlowLayout(ui->_driveButtonsWidget, 0, 5, 5);
+		auto* flowLayout = new CFlowLayout(ui->_driveButtonsWidget, 0, 5, 5);
 #endif
 		flowLayout->setSpacing(1);
 		ui->_driveButtonsWidget->setLayout(flowLayout);
@@ -912,16 +929,17 @@ void CPanelWidget::updateCurrentVolumeButtonAndInfoLabel()
 	}
 }
 
-bool CPanelWidget::pasteImage(const QImage& image)
+bool CPanelWidget::pasteImage(const QImage& image, bool lossyCompression)
 {
 	const QString currentDirPath = currentDirPathNative();
 	assert(currentDirPath.endsWith(nativeSeparator()));
 
-	QString imagePath = currentDirPath + "clipboard.png";
-	for (int i = 1; CFileSystemObject{ imagePath }.exists(); ++i)
+	const QString imagePathTemplate = currentDirPath + (lossyCompression ? "%1.jpg" : "%1.png");
+	QString imagePath = imagePathTemplate.arg("clipboard");
+	for (int i = 1; QFile::exists(imagePath); ++i)
 	{
-		imagePath = currentDirPath + "clipboard(" + QString::number(i) + ").png";
+		imagePath = imagePathTemplate.arg("clipboard_" + QString::number(i));
 	}
 
-	return image.save(imagePath, "png");
+	return lossyCompression ? image.save(imagePath, "jpg", 75) : image.save(imagePath, "png");
 }

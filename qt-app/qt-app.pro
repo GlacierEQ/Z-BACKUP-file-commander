@@ -6,7 +6,9 @@ lessThan(QT_MAJOR_VERSION, 6) {
 	win*:QT += winextras
 }
 
-CONFIG += strict_c++ c++2b
+CONFIG += strict_c++
+
+include(../global.pri)
 
 mac* | linux* | freebsd{
 	CONFIG(release, debug|release):CONFIG *= Release optimize_full
@@ -53,7 +55,6 @@ SOURCES += \
 	src/panel/cpanelwidget.cpp \
 	src/progressdialogs/ccopymovedialog.cpp \
 	src/progressdialogs/cpromptdialog.cpp \
-	src/panel/qflowlayout.cpp \
 	src/panel/filelistwidget/model/cfilelistmodel.cpp \
 	src/panel/filelistwidget/cfilelistview.cpp \
 	src/panel/filelistwidget/model/cfilelistsortfilterproxymodel.cpp \
@@ -70,14 +71,15 @@ SOURCES += \
 	src/progressdialogs/cdeleteprogressdialog.cpp \
 	src/aboutdialog/caboutdialog.cpp \
 	src/progressdialogs/progressdialoghelpers.cpp \
-	src/panel/cpaneldisplaycontroller.cpp
+	src/panel/cpaneldisplaycontroller.cpp \
+	src/tools/CFileStatsWindow.cpp
 
 HEADERS += \
 	src/cmainwindow.h \
 	src/panel/cpanelwidget.h \
 	src/progressdialogs/ccopymovedialog.h \
+	src/progressdialogs/cfileoperationdialogbase.h \
 	src/progressdialogs/cpromptdialog.h \
-	src/panel/qflowlayout.h \
 	src/panel/filelistwidget/model/cfilelistmodel.h \
 	src/panel/columns.h \
 	src/panel/filelistwidget/cfilelistview.h \
@@ -93,6 +95,7 @@ HEADERS += \
 	src/panel/filelistwidget/cfilelistfilterdialog.h \
 	src/filessearchdialog/cfilessearchwindow.h \
 	src/progressdialogs/cdeleteprogressdialog.h \
+	src/tools/CFileStatsWindow.h \
 	src/version.h \
 	src/aboutdialog/caboutdialog.h \
 	src/progressdialogs/progressdialoghelpers.h \
@@ -110,7 +113,6 @@ FORMS += \
 	src/settings/csettingspageoperations.ui \
 	src/favoritelocationseditor/cfavoritelocationseditor.ui \
 	src/favoritelocationseditor/cnewfavoritelocationdialog.ui \
-	src/panel/filelistwidget/cfilelistfilterdialog.ui \
 	src/filessearchdialog/cfilessearchwindow.ui \
 	src/progressdialogs/cdeleteprogressdialog.ui \
 	src/aboutdialog/caboutdialog.ui
@@ -160,6 +162,7 @@ win32*:!*msvc2012:*msvc* {
 
 
 mac*|linux*|freebsd{
+	PRE_TARGETDEPS += $${DESTDIR_NOARCH}/libthin_io.a $${DESTDIR_NOARCH}/libcpputils.a $${DESTDIR_NOARCH}/libqtutils.a
 	PRE_TARGETDEPS += $${DESTDIR}/libcore.a
 }
 

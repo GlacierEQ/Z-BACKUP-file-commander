@@ -15,7 +15,7 @@ DISABLE_COMPILER_WARNINGS
 RESTORE_COMPILER_WARNINGS
 
 CDeleteProgressDialog::CDeleteProgressDialog(QWidget* parent, std::vector<CFileSystemObject>&& source, QString destination, CMainWindow *mainWindow) :
-	QWidget(parent, Qt::Window),
+	CFileOperationDialogBase(parent, Qt::Window),
 	ui(new Ui::CDeleteProgressDialog),
 	_performer(new COperationPerformer(operationDelete, std::move(source), std::move(destination))),
 	_mainWindow(mainWindow)
@@ -37,7 +37,9 @@ CDeleteProgressDialog::CDeleteProgressDialog(QWidget* parent, std::vector<CFileS
 	_eventsProcessTimer = new QTimer{ this };
 	_eventsProcessTimer->setInterval(100);
 	_eventsProcessTimer->start();
-	connect(_eventsProcessTimer, &QTimer::timeout, this, [this]() {processEvents(); });
+	connect(_eventsProcessTimer, &QTimer::timeout, this, [this]() { processEvents(); });
+
+	adjustSize();
 
 	_performer->setObserver(this);
 	_performer->start();
@@ -112,11 +114,16 @@ void CDeleteProgressDialog::pauseResume()
 void CDeleteProgressDialog::background()
 {
 	ui->_btnBackground->setVisible(false);
-	QTimer::singleShot(0, this, [this](){
-		setGeometry(QRect(geometry().topLeft(), QPoint(geometry().topLeft().x() + minimumSize().width(), geometry().topLeft().y() + minimumSize().height())));
-		_mainWindow->raise();
+	// TODO: why the need for QueuedConnection here?
+	QMetaObject::invokeMethod(this, [this](){
+		const QSize minsize = minimumSize();
+		const QPoint position = _mainWindow->nextBackgroundDialogPosition(); // Bottom left point
+		const QRect newGeometry = QRect{ QPoint{ position.x(), position.y() - minsize.height() }, minsize };
+		setGeometry(newGeometry);
+
+		_isInBackroundMode = true;
 		_mainWindow->activateWindow();
-	});
+	}, Qt::QueuedConnection);
 }
 
 void CDeleteProgressDialog::cancel()

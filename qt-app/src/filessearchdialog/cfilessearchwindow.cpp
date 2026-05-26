@@ -4,6 +4,7 @@
 #include "../cmainwindow.h"
 #include "settings/csettings.h"
 #include "filesystemhelperfunctions.h"
+#include "iconprovider/ciconprovider.h"
 
 #include "qtcore_helpers/qstring_helpers.hpp"
 #include "widgets/cpersistentwindow.h"
@@ -11,15 +12,15 @@
 DISABLE_COMPILER_WARNINGS
 #include "ui_cfilessearchwindow.h"
 
-#include <QDebug>
+#include <QClipboard>
 #include <QFileDialog>
 #include <QLineEdit>
 #include <QMessageBox>
-#include <QTimer>
 RESTORE_COMPILER_WARNINGS
 
 #define SETTINGS_NAME_TO_FIND            QSL("FileSearchDialog/Ui/NameToFind")
 #define SETTINGS_NAME_CASE_SENSITIVE     QSL("FileSearchDialog/Ui/CaseSensitiveName")
+#define SETTINGS_NAME_PARTIAL_MATCH      QSL("FileSearchDialog/Ui/NamePartialMatch")
 #define SETTINGS_CONTENTS_TO_FIND        QSL("FileSearchDialog/Ui/ContentsToFind")
 #define SETTINGS_CONTENTS_CASE_SENSITIVE QSL("FileSearchDialog/Ui/CaseSensitiveContents")
 #define SETTINGS_CONTENTS_IS_REGEX       QSL("FileSearchDialog/Ui/ContentsIsRegex")
@@ -37,6 +38,10 @@ CFilesSearchWindow::CFilesSearchWindow(const std::vector<QString>& targets, QWid
 
 	connect(ui->btnSearch, &QPushButton::clicked, this, &CFilesSearchWindow::search);
 
+	ui->nameToFind->setHistoryMode(true);
+	ui->fileContentsToFind->setHistoryMode(true);
+	ui->searchRoot->setHistoryMode(true);
+
 	ui->nameToFind->enableAutoSave(SETTINGS_NAME_TO_FIND);
 	ui->fileContentsToFind->enableAutoSave(SETTINGS_CONTENTS_TO_FIND);
 	ui->fileContentsToFind->setSaveCurrentText(true);
@@ -53,6 +58,7 @@ CFilesSearchWindow::CFilesSearchWindow(const std::vector<QString>& targets, QWid
 
 	CSettings s;
 	ui->cbNameCaseSensitive->setChecked(s.value(SETTINGS_NAME_CASE_SENSITIVE, false).toBool());
+	ui->cbNamePartialMatch->setChecked(s.value(SETTINGS_NAME_PARTIAL_MATCH, true).toBool());
 	ui->cbContentsCaseSensitive->setChecked(s.value(SETTINGS_CONTENTS_CASE_SENSITIVE, false).toBool());
 	ui->cbRegexFileContents->setChecked(s.value(SETTINGS_CONTENTS_IS_REGEX, false).toBool());
 
@@ -66,11 +72,12 @@ CFilesSearchWindow::CFilesSearchWindow(const std::vector<QString>& targets, QWid
 		CController::get().activePanel().goToItem(CFileSystemObject(item->data(Qt::UserRole).toString()));
 		CMainWindow::get()->activateWindow();
 	});
+	connect(ui->resultsList, &QListWidget::customContextMenuRequested, this, &CFilesSearchWindow::showContextMenu);
 
-	QTimer::singleShot(0, this, [this](){
+	QMetaObject::invokeMethod(this, [this](){
 		ui->nameToFind->setFocus();
 		ui->nameToFind->lineEdit()->selectAll();
-	});
+	}, Qt::QueuedConnection);
 }
 
 CFilesSearchWindow::~CFilesSearchWindow()
@@ -79,6 +86,7 @@ CFilesSearchWindow::~CFilesSearchWindow()
 
 	CSettings s;
 	s.setValue(SETTINGS_NAME_CASE_SENSITIVE, ui->cbNameCaseSensitive->isChecked());
+	s.setValue(SETTINGS_NAME_PARTIAL_MATCH, ui->cbNamePartialMatch->isChecked());
 	s.setValue(SETTINGS_CONTENTS_CASE_SENSITIVE, ui->cbContentsCaseSensitive->isChecked());
 	s.setValue(SETTINGS_CONTENTS_IS_REGEX, ui->cbRegexFileContents->isChecked());
 
@@ -140,11 +148,24 @@ void CFilesSearchWindow::search()
 
 	_matches.clear();
 
-	const QString what = ui->nameToFind->currentText();
+	const QString filtersString = ui->nameToFind->currentText();
 	const QString withText = ui->fileContentsToFind->currentText();
 
+	QStringList filters = filtersString.split(';', Qt::SkipEmptyParts);
+
+	if (ui->cbNamePartialMatch->isChecked())
+	{
+		for (QString& what : filters)
+		{
+			if (!what.startsWith('*'))
+				what.prepend('*');
+			if (!what.endsWith('*'))
+				what.append('*');
+		}
+	}
+
 	if (_engine.search(
-		what,
+		filters,
 		ui->cbNameCaseSensitive->isChecked(),
 		ui->searchRoot->currentText().split(QSL("; ")),
 		withText,
@@ -157,7 +178,7 @@ void CFilesSearchWindow::search()
 		ui->btnSearch->setText(tr("Stop"));
 		ui->resultsList->clear();
 
-		QString title = what;
+		QString title = filtersString;
 		if (!withText.isEmpty())
 			title += '/' + withText;
 		title += ' ' + tr("search results");
@@ -169,11 +190,20 @@ void CFilesSearchWindow::addResultToUi(const QString& path)
 {
 	ui->resultsList->setUpdatesEnabled(false);
 
-	const bool isDir = QFileInfo(path).isDir();
+	const CFileSystemObject object{ path };
+	const bool isDir = object.isDir();
+
+	QString name = toNativeSeparators(path);
+	if (isDir)
+	{
+		if (name.endsWith(nativeSeparator()))
+			name.chop(1);
+		name.prepend('[').append(']');
+	}
 
 	auto* item = new QListWidgetItem;
-	const QString nativePath = toNativeSeparators(path);
-	item->setText(isDir ? ('[' % nativePath % ']') : nativePath);
+	item->setText(name);
+	item->setIcon(CIconProvider::iconForFilesystemObject(object, true));
 	item->setData(Qt::UserRole, path);
 	ui->resultsList->addItem(item);
 
@@ -225,4 +255,16 @@ void CFilesSearchWindow::loadResults()
 		_matches.push_back(line);
 		addResultToUi(line);
 	}
+}
+
+void CFilesSearchWindow::showContextMenu(const QPoint& pos)
+{
+	QListWidgetItem *clickedItem = ui->resultsList->itemAt(pos);
+
+	QMenu menu(this);
+	const QAction *copyAction = menu.addAction("Copy path to clipboard");
+	const QAction *selectedAction = menu.exec(ui->resultsList->mapToGlobal(pos));
+
+	if (selectedAction == copyAction)
+		QApplication::clipboard()->setText(escapedPath(toNativeSeparators(clickedItem->data(Qt::UserRole).toString())));
 }

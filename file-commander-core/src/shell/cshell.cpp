@@ -11,7 +11,7 @@
 
 DISABLE_COMPILER_WARNINGS
 #include <QDebug>
-#include <QFileInfo>
+#include <QFile>
 #include <QProcess>
 #include <QStringBuilder>
 RESTORE_COMPILER_WARNINGS
@@ -23,16 +23,20 @@ RESTORE_COMPILER_WARNINGS
 #include <string.h> // memset
 
 #ifdef _WIN32
+#include "windows/windowsutils.h"
+
 #include <Windows.h>
+#include <ShObjIdl.h>
+#include <ShlObj.h>
+#include <windowsx.h>
+#include <shellapi.h>
 #endif
 
-std::pair<QString /* exe path */, QString /* args */> OsShell::shellExecutable()
+static std::pair<QString /* exe path */, QString /* args */> parseCommandAndArguments(const QString& cmdLine)
 {
-#ifdef _WIN32
-	QString shell = CSettings{}.value(KEY_OTHER_SHELL_COMMAND_NAME, QStringLiteral("powershell.exe")).toString();
-	QStringList argsList = QProcess::splitCommand(shell);
+	QStringList argsList = QProcess::splitCommand(cmdLine);
 	assert_and_return_r(!argsList.empty(), {});
-	shell = std::move(argsList.front());
+	QString cmd = std::move(argsList.front());
 	argsList.pop_front();
 
 	QString argsString;
@@ -47,38 +51,58 @@ std::pair<QString /* exe path */, QString /* args */> OsShell::shellExecutable()
 			argsString += str;
 	}
 
-	return { shell, argsString };
+	return { std::move(cmd), std::move(argsString) };
+}
 
-#elif defined __APPLE__
-	const QString shellCommand = CSettings().value(KEY_OTHER_SHELL_COMMAND_NAME, "/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal").toString();
-	return { shellCommand , {} };
-#elif defined __linux__ || defined __FreeBSD__
-	const QString consoleExecutable = CSettings().value(KEY_OTHER_SHELL_COMMAND_NAME).toString();
-	if (QFileInfo(consoleExecutable).exists())
-		return { consoleExecutable, {} };
-
-	static constexpr const char* knownTerminals[][2] {
-		{ "/usr/bin/konsole", "" }, // KDE
-		{ "/usr/bin/gnome-terminal", "" }, // Gnome
-		{ "/usr/bin/pantheon-terminal", "" }, // Pantheon (Elementary OS)
-		{ "/usr/bin/qterminal", "" }, // QTerminal under linux
-		{ "/usr/local/bin/qterminal", "" }, // QTerminal under freebsd
+static QString defaultShellExecutableCommand()
+{
+#ifdef _WIN32
+	static constexpr const char* knownTerminals[][2]{
+		{ "wt.exe", "-d %dir%" }, // Windows Terminal
+		{ "pwsh.exe", nullptr }, // New powershell?
+		{ "powershell.exe", nullptr }, // Classic powershell
+		{ "cmd.exe", nullptr }
+	};
+#elif defined __linux__
+	static constexpr const char* knownTerminals[][2]{
+		{ "/usr/bin/konsole", nullptr }, // KDE
+		{ "/usr/bin/gnome-terminal", nullptr }, // Gnome
+		{ "/usr/bin/pantheon-terminal", nullptr }, // Pantheon (Elementary OS)
+		{ "/usr/bin/qterminal", nullptr }, // QTerminal under linux
+		{ "/usr/local/bin/qterminal", nullptr }, // QTerminal under freebsd
 		{ "/usr/bin/lxterminal", "--working-directory=%dir%" }
 	};
+#elif defined __APPLE__
+	static constexpr const char* knownTerminals[][2]{
+		{ "/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", nullptr },
+	};
+#else
+	#pragma message("unknown platform")
+	static constexpr const char* knownTerminals[][2] {
+		{ "", nullptr }
+	};
+#endif
 
-	for (const auto& candidate: knownTerminals)
-		if (QFileInfo(candidate[0]).exists())
-			return { candidate[0], candidate[1] };
+	for (const auto& candidate : knownTerminals)
+	{
+		const QString qstring = candidate[0];
+		if (QFile::exists(qstring) || OsShell::isInPath(qstring))
+			return candidate[1] ? (qstring + ' ' + candidate[1]) : qstring;
+	}
 
 	return {};
-#else
-	#error unknown platform
-#endif
+}
+
+std::pair<QString /* exe path */, QString /* args */> OsShell::shellExecutable()
+{
+	//const QString shell = CSettings{}.value(KEY_OTHER_SHELL_COMMAND_NAME, defaultShellExecutableCommand()).toString();
+	auto shell = defaultShellExecutableCommand();
+	return parseCommandAndArguments(shell);
 }
 
 void OsShell::executeShellCommand(const QString& command, const QString& workingDir)
 {
-	std::thread([command, workingDir](){
+	std::thread([command, workingDir] {
 	#ifdef _WIN32
 		WCHAR commandString[32768] = { 0 };
 		const auto len = (QStringLiteral("pushd ") + workingDir + " && " + command).toWCharArray(commandString);
@@ -95,9 +119,6 @@ void OsShell::executeShellCommand(const QString& command, const QString& working
 }
 
 #ifdef _WIN32
-#include "windows/windowsutils.h"
-
-#include <shellapi.h>
 
 bool OsShell::runExecutable(const QString& command, const QString& arguments, const QString& workingDir)
 {
@@ -146,10 +167,6 @@ bool OsShell::runExecutable(const QString & command, const QString & parameters,
 #endif
 
 #ifdef _WIN32
-#include <ShObjIdl.h>
-#include <ShlObj.h>
-#include <windowsx.h>
-
 class CItemIdListReleaser {
 public:
 	explicit CItemIdListReleaser(ITEMIDLIST * idList) : _idList(idList) {}
@@ -222,13 +239,11 @@ bool OsShell::copyObjectsToClipboard(const std::vector<std::wstring>& objects, v
 
 	CComInterfaceReleaser menuReleaser(imenu);
 
-	const char command[] = "Copy";
-
 	CMINVOKECOMMANDINFO info;
 	::memset(&info, 0, sizeof(info));
 	info.cbSize = sizeof(info);
 	info.hwnd = reinterpret_cast<HWND>(parentWindow);
-	info.lpVerb = command;
+	info.lpVerb = "Copy";
 	info.nShow = SW_SHOWNORMAL;
 	const auto result = imenu->InvokeCommand((LPCMINVOKECOMMANDINFO)&info);
 
@@ -248,13 +263,11 @@ bool OsShell::cutObjectsToClipboard(const std::vector<std::wstring>& objects, vo
 
 	CComInterfaceReleaser menuReleaser(imenu);
 
-	const char command [] = "Cut";
-
 	CMINVOKECOMMANDINFO info;
 	::memset(&info, 0, sizeof(info));
 	info.cbSize = sizeof(info);
 	info.hwnd = reinterpret_cast<HWND>(parentWindow);
-	info.lpVerb = command;
+	info.lpVerb = "Cut";
 	info.nShow = SW_SHOWNORMAL;
 	const auto result = imenu->InvokeCommand((LPCMINVOKECOMMANDINFO) &info);
 
@@ -274,13 +287,11 @@ bool OsShell::pasteFilesAndFoldersFromClipboard(std::wstring destFolder, void * 
 
 	CComInterfaceReleaser menuReleaser(imenu);
 
-	const char command[] = "Paste";
-
 	CMINVOKECOMMANDINFO info;
 	::memset(&info, 0, sizeof(info));
 	info.cbSize = sizeof(info);
 	info.hwnd = reinterpret_cast<HWND>(parentWindow);
-	info.lpVerb = command;
+	info.lpVerb = "Paste";
 	info.nShow = SW_SHOWNORMAL;
 	const auto result = imenu->InvokeCommand((LPCMINVOKECOMMANDINFO) &info);
 
@@ -547,3 +558,21 @@ bool OsShell::recycleBinContextMenu(int /*xPos*/, int /*yPos*/, void */*parentWi
 #else
 #error unsupported platform
 #endif
+
+bool OsShell::isInPath(const QString& fileName)
+{
+#ifdef _WIN32
+	static constexpr char pathSeparator = ';';
+#else
+	static constexpr char pathSeparator = ':';
+#endif
+	const QString path = qEnvironmentVariable("PATH");
+	const QStringList pathEntries = path.split(pathSeparator, Qt::SkipEmptyParts);
+	for (const QString& pathEntry : pathEntries)
+	{
+		if (QFile::exists(pathEntry + '/' + fileName))
+			return true;
+	}
+
+	return false;
+}

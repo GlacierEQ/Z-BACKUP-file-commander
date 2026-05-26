@@ -37,7 +37,7 @@ CPanelWidget* CPanelDisplayController::panelWidget() const
 	return _panelWidget;
 }
 
-void CPanelDisplayController::startQuickView(CFileCommanderViewerPlugin::PluginWindowPointerType&& viewerWindow)
+void CPanelDisplayController::startQuickView(CFileCommanderViewerPlugin::WindowPtr<CPluginWindow>&& viewerWindow)
 {
 	if (!viewerWindow)
 		return;
@@ -52,6 +52,7 @@ void CPanelDisplayController::startQuickView(CFileCommanderViewerPlugin::PluginW
 	_quickViewActive = _quickViewWindow ? true : false;
 	// Sanity check
 	assert_and_return_r(_panelStackedWidget && _panelStackedWidget->count() == 1, );
+	_quickViewWindow->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
 	_panelStackedWidget->addWidget(_quickViewWindow->centralWidget());
 	_panelStackedWidget->setCurrentIndex(1);
 }

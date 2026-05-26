@@ -5,15 +5,16 @@
 #include "iconprovider/ciconprovider.h"
 #include "../../../cmainwindow.h"
 #include "../../columns.h"
+#include "qtcore_helpers/qdatetime_helpers.hpp"
 
 #include "assert/advanced_assert.h"
+
+#include <3rdparty/ankerl/unordered_dense.h>
 
 DISABLE_COMPILER_WARNINGS
 #include <QMimeData>
 #include <QUrl>
 RESTORE_COMPILER_WARNINGS
-
-#include <unordered_set>
 
 inline QVariant itemData(const CFileSystemObject& item, int column)
 {
@@ -43,7 +44,7 @@ inline QVariant itemData(const CFileSystemObject& item, int column)
 
 	case DateColumn:
 		if (!item.isCdUp()) [[likely]]
-			return item.modificationDateString();
+			return fromTime_t(item.modificationTime()).toString("dd.MM.yyyy hh:mm:ss");
 		else
 			return {};
 
@@ -219,7 +220,7 @@ QMimeData *CFileListModel::mimeData(const QModelIndexList & indexes) const
 {
 	auto* mime = new QMimeData();
 	QList<QUrl> urls;
-	std::unordered_set<int> rows;
+	ankerl::unordered_dense::set<int> rows;
 	for(const auto& idx: indexes)
 	{
 		if (idx.isValid() && !rows.contains(idx.row()))

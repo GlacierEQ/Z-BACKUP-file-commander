@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-13, windows-latest]
+        os: [ubuntu-22.04, macos-14, windows-latest]
 
     steps:
     - name: Checkout
@@ -27,12 +27,28 @@ jobs:
         submodules: recursive
 
     - name: Sys info
-      if: "startsWith(matrix.os, 'windows')"
-      run: wmic cpu get name, numberofcores, maxclockspeed
+      if: startsWith(matrix.os, 'windows')
+      shell: pwsh
+      run: |
+        $cpu = Get-CimInstance Win32_Processor
+        $mem = Get-CimInstance Win32_ComputerSystem
+
+        $cpu | ForEach-Object {
+          Write-Host "CPU: $($_.Name)"
+          Write-Host "  Cores: $($_.NumberOfCores)"
+          Write-Host "  Logical processors: $($_.NumberOfLogicalProcessors)"
+          Write-Host "  Max clock (MHz): $($_.MaxClockSpeed)"
+        }
+
+        $totalRamGB = [Math]::Round($mem.TotalPhysicalMemory / 1GB, 2)
+        Write-Host "RAM: $totalRamGB GB"
 
     - name: Sys info
       if: "startsWith(matrix.os, 'mac')"
-      run: sysctl -a | grep cpu | grep hw
+      run: |
+        sysctl -a | grep cpu | grep hw
+        sysctl -a | grep brand_string
+        sysctl -n hw.machine
 
     - name: Sys info
       if: "startsWith(matrix.os, 'ubuntu')"
@@ -44,42 +60,48 @@ jobs:
 
     - name: Install Qt
       if: "startsWith(matrix.os, 'windows')"
-      uses: jurplel/install-qt-action@v3
+      uses: jurplel/install-qt-action@v4
       with:
         version: '6.9.*'
+        target: desktop
         arch: 'win64_msvc2022_64'
         archives: 'qtbase icu qtsvg'
         modules: 'qt5compat qtimageformats'
+        cache: 'true'
 
     - name: Install Qt
       if: "startsWith(matrix.os, 'ubuntu')"
-      uses: jurplel/install-qt-action@v3
+      uses: jurplel/install-qt-action@v4
       with:
         version: '6.9.*'
+        target: desktop
         arch: 'linux_gcc_64'
         archives: 'qtbase icu qtsvg'
         modules: 'qt5compat qtimageformats'
+        cache: 'true'
 
 
     - name: Install Qt
       if: "startsWith(matrix.os, 'macos')"
-      uses: jurplel/install-qt-action@v3
+      uses: jurplel/install-qt-action@v4
       with:
         version: '6.9.*'
+        target: desktop
         arch: 'clang_64'
         archives: 'qtbase icu qtsvg'
         modules: 'qt5compat qtimageformats'
+        cache: 'true'
 
     - name: Windows - setup MSBuild
       if: startsWith(matrix.os, 'windows')
-      uses: microsoft/setup-msbuild@v1
+      uses: microsoft/setup-msbuild@v2
 
     - name: Windows - building main installer
       if: startsWith(matrix.os, 'windows')
       shell: cmd
       run: |
-        %Qt6_DIR%\bin\qmake.exe -v
-        set QTDIR64=%Qt6_DIR%
+        %QT_ROOT_DIR%\bin\qmake.exe -v
+        set QTDIR64=%QT_ROOT_DIR%
         cd installer\windows\
         create_installer.bat
         cd ..\..
@@ -91,7 +113,7 @@ jobs:
       working-directory: ${{env.GITHUB_WORKSPACE}}
       run: |
         clang --version
-        ./installer/mac/create_dmg.sh $Qt6_DIR
+        ./installer/mac/create_dmg.sh $QT_ROOT_DIR
 
     - name: Linux
       if: startsWith(matrix.os, 'ubuntu')
@@ -102,18 +124,18 @@ jobs:
         sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-12 50
         sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-12 50
         g++ --version
-        export PATH=$Qt6_DIR/bin/:$PATH
+        export PATH=$QT_ROOT_DIR/bin/:$PATH
         wget -c -nv "https://github.com/probonopd/linuxdeployqt/releases/download/7/linuxdeployqt-7-x86_64.AppImage"
         chmod a+x linuxdeployqt-7-x86_64.AppImage
         unset QTDIR; unset QT_PLUGIN_PATH ; unset LD_LIBRARY_PATH
-        $Qt6_DIR/bin/qmake -r CONFIG+=release
+        $QT_ROOT_DIR/bin/qmake -r CONFIG+=release
         make -j
         # Linux: building AppImage
         cp ./qt-app/resources/icon.png ./bin/release/x64/
         cp ./installer/linux/file_commander.desktop ./bin/release/x64/
-        export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${Qt6_DIR}/lib/
+        export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${QT_ROOT_DIR}/lib/
         sudo ldconfig
-        ./linuxdeployqt-7-x86_64.AppImage ./bin/release/x64/FileCommander -appimage -unsupported-allow-new-glibc -bundle-non-qt-libs -qmake=$Qt6_DIR/bin/qmake -extra-plugins=platforms/,iconengines/,imageformats/,tls/,networkinformation/,platformthemes/,wayland-decoration-client/,wayland-graphics-integration-client/,wayland-shell-integration -executable=./bin/release/x64/libplugin_filecomparison.so.1.0.0 -executable=./bin/release/x64/libplugin_imageviewer.so.1.0.0 -executable=./bin/release/x64/libplugin_textviewer.so.1.0.0
+        ./linuxdeployqt-7-x86_64.AppImage ./bin/release/x64/FileCommander -appimage -unsupported-allow-new-glibc -bundle-non-qt-libs -qmake=$QT_ROOT_DIR/bin/qmake -extra-plugins=platforms/,iconengines/,imageformats/,tls/,networkinformation/,platformthemes/,wayland-decoration-client/,wayland-graphics-integration-client/,wayland-shell-integration -executable=./bin/release/x64/libplugin_filecomparison.so.1.0.0 -executable=./bin/release/x64/libplugin_imageviewer.so.1.0.0 -executable=./bin/release/x64/libplugin_textviewer.so.1.0.0
         ls -Ac
         mv ./File_Commander*.AppImage ./FileCommander.AppImage
 
@@ -138,9 +160,26 @@ jobs:
       run: |
         cd file-commander-core\core-tests\
         dir
-        call "%programfiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64 && "%Qt6_DIR%\bin\qmake.exe" -tp vc -r
+        call "%programfiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64 && "%QT_ROOT_DIR%\bin\qmake.exe" -tp vc -r
         msbuild /t:Build /p:Configuration=Release;PlatformToolset=v143 core-tests.sln
         cd ..\..
+
+    - name: Setup RAM Disk
+      if: startsWith(matrix.os, 'windows')
+      uses: chad-golden/setup-ramdisk@v1.0.1
+      with:
+        size-in-mb: 512    # Optional: Default is 2048
+        drive-letter: 'R'   # Optional: Default is R
+        copy-workspace: false # Optional: Default is false
+
+    - name: Make temp folder on RAM disk
+      if: startsWith(matrix.os, 'windows')
+      shell: pwsh
+      run: |
+        New-Item -Path R:\Temp -ItemType Directory -Force
+        echo "TEMP=R:\\Temp" >> $env:GITHUB_ENV
+        echo "TMP=R:\\Temp"  >> $env:GITHUB_ENV
+        echo "TMPDIR=R:\\Temp" >> $env:GITHUB_ENV
 
     - name: Running tests - Windows
       if: startsWith(matrix.os, 'windows')
@@ -148,8 +187,9 @@ jobs:
       run: |
         .\bin\release\x64\fso_test.exe
         .\bin\release\x64\fso_test_high_level.exe
-
-        For ($i=1; $i -le 20; $i++) {
+        $N=20
+        For ($i=1; $i -le $N; $i++) {
+          Write-Output "Iteration $i/$N"
           $randomSeed = ((get-date -Uformat %s).remove(10, 1));
           $randomSeed = $randomSeed.substring($randomSeed.Length - 8);
           & .\bin\release\x64\operationperformer_test.exe --std-seed $randomSeed;
@@ -163,27 +203,27 @@ jobs:
       if: startsWith(matrix.os, 'macos')
       run: |
         cd file-commander-core/core-tests
-        $Qt6_DIR/bin/qmake -r CONFIG+=release
+        $QT_ROOT_DIR/bin/qmake -r CONFIG+=release
         make -j
         cd ../../
-        for f in $(find bin/release/x64/ -name *.app); do $Qt6_DIR/bin/macdeployqt $f; done
+        for f in $(find bin/release/x64/ -name *.app); do $QT_ROOT_DIR/bin/macdeployqt $f; done
 
     - name: Running tests - Mac
       if: startsWith(matrix.os, 'macos')
       run: |
         set -e; ./bin/release/x64/fso_test.app/Contents/MacOS/fso_test
         set -e; ./bin/release/x64/fso_test_high_level.app/Contents/MacOS/fso_test_high_level
-        set -e; for i in `seq 1 20`; do ./bin/release/x64/operationperformer_test.app/Contents/MacOS/operationperformer_test --std-seed $(date +%s); sleep 1; done
+        set -e; for i in `seq 1 20`; do echo "Iteration $i"; ./bin/release/x64/operationperformer_test.app/Contents/MacOS/operationperformer_test --std-seed $(date +%s); sleep 1; done
         set -e; ./bin/release/x64/filecomparator_test.app/Contents/MacOS/filecomparator_test --std-seed $(date +%s)
 
     - name: Building tests - Linux
       if: startsWith(matrix.os, 'ubuntu')
       run: |
         cd file-commander-core/core-tests
-        $Qt6_DIR/bin/qmake -r CONFIG+=release
+        $QT_ROOT_DIR/bin/qmake -r CONFIG+=release
         make -j
         cd ../../
-        for f in $(find bin/release/x64/ -name *.app); do $Qt6_DIR/bin/macdeployqt $f; done
+        for f in $(find bin/release/x64/ -name *.app); do $QT_ROOT_DIR/bin/macdeployqt $f; done
         ./linuxdeployqt-7-x86_64.AppImage ./bin/release/x64/fso_test -unsupported-allow-new-glibc -bundle-non-qt-libs -extra-plugins=platforms/
         ./linuxdeployqt-7-x86_64.AppImage ./bin/release/x64/fso_test_high_level -unsupported-allow-new-glibc -bundle-non-qt-libs -extra-plugins=platforms/
         ./linuxdeployqt-7-x86_64.AppImage ./bin/release/x64/operationperformer_test -unsupported-allow-new-glibc -bundle-non-qt-libs -extra-plugins=platforms/
@@ -194,7 +234,7 @@ jobs:
       run: |
         set -e; ./bin/release/x64/fso_test
         set -e; ./bin/release/x64/fso_test_high_level
-        set -e; for i in `seq 1 20`; do ./bin/release/x64/operationperformer_test --std-seed $(date +%s); sleep 1; done
+        set -e; for i in `seq 1 20`; do echo "Iteration $i"; ./bin/release/x64/operationperformer_test --std-seed $(date +%s); sleep 1; done
         set -e; ./bin/release/x64/filecomparator_test --std-seed $(date +%s)
 
     - name: Archive DMG
@@ -225,13 +265,13 @@ jobs:
       contents: write
       deployments: write
       pull-requests: read
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
-    - name: 'Build Changelog'
-      id: build_changelog
-      uses: mikepenz/release-changelog-builder-action@v4
+    - name: Checkout code
+      uses: actions/checkout@v4
       with:
-       token: '${{ github.token }}'
+        fetch-depth: 0 # required to access full history and tags
+        fetch-tags: true
 
     - name: Download EXE
       uses: actions/download-artifact@v4
@@ -249,6 +289,52 @@ jobs:
         name: FileCommander.AppImage
         path: .
 
+    - name: Generate changelog (commits between previous tag and this tag)
+      id: changelog
+      shell: pwsh
+      env:
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        CURRENT_REF: ${{ github.ref }}
+      run: |
+        $ErrorActionPreference = "Stop"
+
+        # Extract current tag name (strip refs/tags/)
+        $currentTag = $env:CURRENT_REF -replace '^refs/tags/', ''
+
+        # Ensure tags are present
+        git fetch --tags --prune
+
+        # Find previous tag (newest first, excluding current tag)
+        $tags = git tag --sort=-creatordate
+        $prevTag = $tags | Where-Object { $_ -ne $currentTag } | Select-Object -First 1
+
+        if ([string]::IsNullOrEmpty($prevTag)) {
+          $title = "Changes up to $currentTag"
+
+          $commits = git log `
+            $currentTag `
+            --pretty=format:"- %s ([%h]($($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/commit/%H))"
+        }
+        else {
+          # Resolve the commit the previous tag points to and exclude it explicitly
+          $prevCommit = git rev-list -n 1 $prevTag
+
+          $commits = git log `
+            $currentTag `
+            --not $prevCommit `
+            --pretty=format:"- %s ([%h]($($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/commit/%H))"
+        }
+
+        if ([string]::IsNullOrWhiteSpace($commits)) {
+          $commits = "(no commits)"
+        }
+
+        # Write multiline output for softprops/action-gh-release
+        "body<<EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        $commits    | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "EOF"       | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
     - name: Create Release
       uses: softprops/action-gh-release@v2
       if: success() && startsWith(github.ref, 'refs/tags/')
@@ -260,4 +346,4 @@ jobs:
         token: ${{ secrets.GITHUB_TOKEN }}
         tag_name: ${{ github.ref }}
         name: ${{ github.ref_name }}
-        body: ${{steps.build_changelog.outputs.changelog}}
+        body: ${{ steps.changelog.outputs.body }}}

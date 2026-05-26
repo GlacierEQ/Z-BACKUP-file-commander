@@ -59,51 +59,122 @@ QString cleanPath(QString path)
 	return path.replace(QStringLiteral(R"(\\)"), QStringLiteral(R"(\)")).replace(QStringLiteral("//"), QStringLiteral("/"));
 }
 
-QString fileSizeToString(uint64_t size, const char maxUnit, const QString &spacer)
+QString fileSizeToString(uint64_t size, const char maxUnit, const QString& spacer, int significantPlaces)
 {
-	static constexpr uint64_t KB = 1024;
-	static constexpr uint64_t MB = 1024 * KB;
-	static constexpr uint64_t GB = 1024 * MB;
+	static constexpr uint64_t KB = 1024ULL;
+	static constexpr uint64_t MB = 1024ULL * KB;
+	static constexpr uint64_t GB = 1024ULL * MB;
+	static constexpr uint64_t TB = 1024ULL * GB;
+	static constexpr uint64_t PB = 1024ULL * TB;
+	static constexpr uint64_t EB = 1024ULL * PB;
 
-	const uint64_t maxUnitSize = [maxUnit]() -> uint64_t {
-		switch(maxUnit) {
-		case 'B': return 0;
-		case 'K': return KB;
-		case 'M': return MB;
-		default:  return uint64_max;
+	struct Unit { uint64_t threshold; const char* label; };
+	static constexpr Unit units[]{
+		{ EB, "EiB" },
+		{ PB, "PiB" },
+		{ TB, "TiB" },
+		{ GB, "GiB" },
+		{ MB, "MiB" },
+		{ KB, "KiB" },
+		{ 0ULL, "B" }
+	};
+
+	const char maxUnitUpper = static_cast<char>(std::toupper(static_cast<unsigned char>(maxUnit)));
+
+	const uint64_t maxUnitSize = [maxUnitUpper]() -> uint64_t {
+		if (maxUnitUpper == 'B')
+			return 0ULL; // bytes-only sentinel
+		for (const auto& u : units) {
+			if (u.label[0] == maxUnitUpper)
+				return u.threshold;
 		}
+		return uint64_max;
 	}();
 
-	QString str;
-	double n = 0.0;
-	if (size >= GB && maxUnitSize >= GB)
+	// First pass: try to satisfy significantPlaces (if non-zero)
+	const Unit* chosen = nullptr;
+	if (significantPlaces > 0)
 	{
-		n = (double)size / double(GB);
-		str = QStringLiteral("%1 GiB").arg(QString::number(n, 'f', 1));
+		// iterate from smallest to largest unit
+		for (int i = std::size(units) - 1; i >= 0; --i)
+		{
+			const auto& u = units[i];
+
+			if (maxUnitSize < u.threshold)
+				continue;
+
+			if (u.threshold != 0ULL)
+			{
+				if (size < u.threshold)
+					continue;
+			}
+
+			const uint64_t whole = (u.threshold == 0ULL) ? size : (size / u.threshold);
+
+			int digits = 1;
+			for (uint64_t tmp = whole; tmp >= 10; tmp /= 10, ++digits) {}
+
+			if (digits <= significantPlaces)
+			{
+				chosen = &u;
+				break; // smallest unit that fits
+			}
+		}
 	}
-	else if (size >= MB && maxUnitSize >= MB)
+
+	// Fallback: only use the unit threshold if none was chosen above (or significantPlaces == 0)
+	if (!chosen)
 	{
-		n = (double)size / double(MB);
-		str = QStringLiteral("%1 MiB").arg(QString::number(n, 'f', 1));
+		for (const auto& u : units)
+		{
+			if (maxUnitSize < u.threshold)
+				continue;
+			if (u.threshold == 0ULL || size >= u.threshold)
+			{
+				chosen = &u;
+				break;
+			}
+		}
 	}
-	else if (size >= KB && maxUnitSize >= KB)
+
+	// Safety: if still not chosen (shouldn't happen), use bytes
+	if (!chosen)
 	{
-		n = (double)size / double(KB);
-		str = QStringLiteral("%1 KiB").arg(QString::number(n, 'f', 1));
+		chosen = &units[6]; // bytes entry
+	}
+
+	// Build numeric string separately so we can insert the spacer into the whole part only
+	QString numeric;
+	if (chosen->threshold == 0ULL)
+	{
+		numeric = QString::number(size);
 	}
 	else
 	{
-		n = (double)size;
-		str = QStringLiteral("%1 B").arg(size);
+		double n = static_cast<double>(size) / static_cast<double>(chosen->threshold);
+		numeric = QString::number(n, 'f', 1);
 	}
 
-	if (!spacer.isEmpty() && n > 0.0f)
+	// Insert thousands spacer into whole part only
+	if (!spacer.isEmpty())
 	{
-		for (int spacerPos = (int)std::log10(n) - 3; spacerPos >= 0; spacerPos -= 3)
-			str.insert(spacerPos + 1, spacer);
+		const qsizetype dotPos = numeric.indexOf('.');
+		const qsizetype wholeLen = (dotPos == -1) ? numeric.size() : dotPos;
+		for (qsizetype pos = wholeLen - 3; pos > 0; pos -= 3)
+			numeric.insert(pos, spacer);
 	}
 
-	return str;
+	QString result;
+	if (chosen->threshold == 0ULL)
+	{
+		result = QStringLiteral("%1 B").arg(numeric);
+	}
+	else
+	{
+		result = QStringLiteral("%1 %2").arg(numeric, QString::fromLatin1(chosen->label));
+	}
+
+	return result;
 }
 
 std::vector<QString> pathComponents(const QString &path)

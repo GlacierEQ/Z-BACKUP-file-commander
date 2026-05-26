@@ -1,8 +1,8 @@
 #include "cfilesystemobject.h"
 #include "filesystemhelperfunctions.h"
+#include "detail/hashmap_helpers.h"
 
 #include "assert/advanced_assert.h"
-#include "hash/wheathash.hpp"
 #include "lang/type_traits_fast.hpp"
 #include "windows/windowsutils.h"
 
@@ -100,7 +100,7 @@ static QString parentForAbsolutePath(QString absolutePath)
 	return absolutePath;
 }
 
-CFileSystemObject & CFileSystemObject::operator=(const QString & path)
+CFileSystemObject& CFileSystemObject::operator=(const QString& path)
 {
 	setPath(path);
 	return *this;
@@ -158,7 +158,7 @@ void CFileSystemObject::refreshInfo()
 	}
 
 	if (const auto pathLength = static_cast<uint64_t>(_properties.fullPath.size()); pathLength != 0)
-		_properties.hash = wheathash64(_properties.fullPath.constData(), pathLength * sizeof(QChar));
+		_properties.hash = QStringHash{}(_properties.fullPath);
 	else
 		_properties.hash = 0; // Workaround: it's much simpler if all empty objects, both default-constructed and not, have a hash of 0
 
@@ -232,7 +232,7 @@ bool CFileSystemObject::exists() const
 	return _properties.exists;
 }
 
-const CFileSystemObjectProperties &CFileSystemObject::properties() const
+const CFileSystemObjectProperties& CFileSystemObject::properties() const
 {
 	return _properties;
 }
@@ -268,15 +268,15 @@ bool CFileSystemObject::isEmptyDir() const
 	return ::PathIsDirectoryEmptyW(path) != 0;
 #else
 	// TODO: use getdents64 on Linux
-	DIR *dir = ::opendir(_properties.fullPath.toLocal8Bit().constData());
+	DIR* dir = ::opendir(_properties.fullPath.toLocal8Bit().constData());
 	if (dir == nullptr) // Not a directory or doesn't exist
 		return false;
 
-	struct dirent *d = nullptr;
-	int n = 0;
+	struct dirent* d = nullptr;
+	size_t n = 0;
 	while ((d = ::readdir(dir)) != nullptr)
 	{
-		if(++n > 2)
+		if (++n > 2)
 			break;
 	}
 
@@ -334,7 +334,7 @@ uint64_t CFileSystemObject::hash() const
 	return _properties.hash;
 }
 
-const QFileInfo &CFileSystemObject::qFileInfo() const
+const QFileInfo& CFileSystemObject::qFileInfo() const
 {
 	return _fileInfo;
 }
@@ -354,7 +354,7 @@ uint64_t CFileSystemObject::rootFileSystemId() const
 		struct stat info;
 		const int ret = stat(_properties.fullPath.toUtf8().constData(), &info);
 		if (ret == 0 || errno == ENOENT)
-			_rootFileSystemId = (uint64_t) info.st_dev;
+			_rootFileSystemId = (uint64_t)info.st_dev;
 		else
 		{
 			qInfo() << __FUNCTION__ << "Failed to query device ID for" << _properties.fullPath;
@@ -394,7 +394,7 @@ QString CFileSystemObject::symLinkTarget() const
 time_t CFileSystemObject::creationTime() const
 {
 	if (_creationDate == invalid_time) [[unlikely]]
-		_creationDate = toTime_t(_fileInfo.birthTime());
+		_creationDate = toTime_t(_fileInfo.birthTime().toLocalTime());
 
 	return _creationDate;
 }
@@ -402,9 +402,9 @@ time_t CFileSystemObject::creationTime() const
 time_t CFileSystemObject::modificationTime() const
 {
 	if (_modificationDate == invalid_time) [[unlikely]]
-		_modificationDate = toTime_t(_fileInfo.lastModified());
+		_modificationDate = toTime_t(_fileInfo.lastModified().toLocalTime());
 
-		return _modificationDate;
+	return _modificationDate;
 }
 
 bool CFileSystemObject::isMovableTo(const CFileSystemObject& dest) const
@@ -441,23 +441,12 @@ QString CFileSystemObject::extension() const
 	return _properties.extension;
 }
 
-QString CFileSystemObject::sizeString() const
-{
-	return _properties.type == File ? fileSizeToString(_properties.size) : QString();
-}
-
-QString CFileSystemObject::modificationDateString() const
-{
-	return fromTime_t(modificationTime()).toLocalTime().toString(QLatin1String("dd.MM.yyyy hh:mm:ss"));
-}
-
-
 // Return the list of consecutive full paths leading from the specified target to its root.
 // E. g. C:/Users/user/Documents/ -> {C:/Users/user/Documents/, C:/Users/user/, C:/Users/, C:/}
 std::vector<QString> pathHierarchy(const QString& path)
 {
 	assert_r(!path.contains('\\'));
-	assert_r(!path.contains(QStringLiteral("//")) || !QStringView{path}.right(path.length() - 2).contains(QLatin1String("//")));
+	assert_r(!path.contains(QStringLiteral("//")) || !QStringView{ path }.right(path.length() - 2).contains(QLatin1String("//")));
 
 	if (path.isEmpty())
 		return {};
