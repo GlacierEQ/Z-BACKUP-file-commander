@@ -1,0 +1,128 @@
+# Threading and concurrency
+
+Qt's main thread owns the UI. Filesystem enumeration, operations, search, and polling run elsewhere and return
+through execution queues, queued Qt invocations, listener callbacks, or typed operation events. Threading primitives live in the
+`cpputils` submodule; read their headers before relying on exact queue or pool semantics.
+
+## Execution map
+
+| Owner | Mechanism | Work |
+|-------|-----------|------|
+| `CController` | shared listing pool, fixed size | `CPanel` file list updates and flattened views' in-place updates, across sides and tabs, and nothing else |
+| `CController` | shared statistics pool, 4 workers | `calculateStatsFor`: the Statistics command's scans and `CPanel` folder size calculations, and nothing else |
+| `CController` | shared application worker pool | Plugin background work and moving to the trash |
+| `CController` | UI execution queue | Plugin UI dispatch and work deferred past panel locks |
+| each `CPanel` | UI execution queue | Panel result publication and observer delivery |
+| each `CFileOperationJob` | interruptible thread | One copy, move, or delete request |
+| `CShellOperationRunner` | interruptible thread per operation | Blocking native shell calls |
+| `CFileSearchEngine` | interruptible thread plus bounded pool | Traversal and content matching |
+| volume enumerator and snapshot poller | periodic threads | Device polling; directory polling where notifications may miss changes |
+| `CIconProvider` | one COM apartment thread plus UI execution queue | Shell icon retrieval for the file list |
+| `CFileSystemWatcher` | `thin_io::directory_watcher`, read on the UI tick; a tree watch is armed on the listing pool | Directory change notification; thin_io's own threads are in its README |
+| `CFileComparator` | `CBackgroundTask` per comparison | One two-file content comparison; the UI polls it from a modal progress dialog |
+| `CFolderComparison` | `CBackgroundTask` per comparison | Tree scan and compare; the UI polls it from a modal progress dialog |
+| `CBatchRenameRun` | `CBackgroundTask` per step | One batch rename step's renames, on the items the session hands out; the UI polls it from a modal progress dialog |
+| `CFileStatisticsScan` | `CBackgroundTask` per scan | The Statistics command's scan; the GUI's Statistics window polls it, the TUI a modal progress dialog |
+| `CFolderAvailabilityChecker` | one-thread pool per volume, abandoning running tasks at destruction | Whether folders exist, for the favorites editor, which polls it. A check of an unreachable network share can block for tens of seconds |
+| `calculateStatsFor` | the calling thread and the caller's pool (`parallelFor`) | Parallel directory statistics, complete on return |
+| `CShellCommand` | `QProcess` owned by the UI thread | One command-line command; Qt reads its pipe and signals the owning thread |
+
+`CMainWindow` drains every tab's panel queue, the icon provider's queue, and the controller UI queue on a timer.
+`CTuiApplication::getEvent` drains the panel and controller queues before every Turbo Vision event. A listing that
+replaces a withdrawn list wakes either front end to drain at once. Tagged queue entries can
+replace older pending entries with the same tag; work queued during a drain waits for the next drain. The volume
+enumerator drains its own notification queue on its own timer. Which listener each queue feeds is in
+[notifications.md](notifications.md).
+
+Both search front ends take their results from a `CFileSearchResultsBuffer` on the UI thread, on a timer: the search
+threads only lock it to add theirs. Each front end aborts and joins its search before the buffer dies.
+`calculateStatsFor` scans on whatever thread calls it, and on the statistics pool's workers: the caller is a
+`CFileStatisticsScan` thread, or a statistics pool worker for a panel dir-size task, under the panel's abort flag.
+A scan holds the pool's workers until it ends, so a long one delays the scans queued behind it, never other work.
+A dir-size task waits for no other task: its own thread can complete the scan when every worker is busy.
+A path bar folder's menu lists that folder on the UI thread as it opens: the folder is an ancestor of one just listed.
+A file's context menu looks up Open With's applications and the files' types on the UI thread as it opens.
+On macOS, `NSWorkspace` reports a failed Open With launch on a background queue, which hands it to the main queue.
+
+## Panel lifetime and publication
+
+Every pool task that captures a `CPanel` carries its nonzero task tag. Panel destruction aborts its scan and retires
+the tag in both pools, removing queued work and waiting for already-started work from that panel without waiting for
+other tabs. Controller declaration order keeps both pools alive until all panels are gone.
+
+Every asynchronous list replacement captures generation, path, and display mode, builds locally, and commits
+through `publishFileListIfCurrent()`. Invalidation only withdraws stale display data; committed notification is the
+point where cursor, selection, persistence, and plugin state may change. Screen-facing callbacks filter by active
+tab ID. See [core-engine.md](core-engine.md) for the complete publication boundary.
+
+A flattened view applies the changed paths its watch reports in place, through one update task at a time on the
+listing pool. The task rereads the paths outside the list mutex and commits under it:
+- A listing that starts drops the changes read before it: it reads the disk after them.
+- An update starts only while the view's listing is committed and no listing is pending.
+- An update commits only if no listing began after it started: that listing may have read the disk after the update did.
+- Changes read while an update runs wait for the next update.
+- An update that finds a new folder link starts a listing instead of committing, from its pool thread.
+
+The listing that enters a flattened view arms its watch on the pool thread and queues it to the UI thread, which
+takes it over only while the tab is active and still shows the flattened view of that folder.
+
+## Lock and teardown boundaries
+
+- `CPanel::_fileListAndCurrentDirMutex` protects directory/list state, the per-folder current-item map, and the
+  tab's selection, name filter and sorting: a commit on a worker prunes the selection, and plugins read it from
+  their threads. Panel
+  worker tasks take their watcher baseline and enumerate the directory outside it; never widen a worker's critical
+  section to cover either. `setPath` checks which folder to move to before taking it, and holds it while arming the
+  watcher, a blocking call. A listing that finds its folder inaccessible searches for another folder on its worker,
+  not on the UI thread.
+- `CController::_pluginAccessMutex` protects active-tab structure, the active-panel state, and the
+  panel/UI lifetime gate. Plugin-facing panel queries and UI enqueue hold it shared; tab/state mutations hold it
+  exclusively.
+  Shutdown holds it exclusively through panel teardown and establishes the empty-panel/unknown-active-panel
+  postconditions before releasing it; later plugin calls derive their no-op result from the state they need.
+- Panel-content subscribers run while the recursive panel mutex is held and may re-enter proxy queries on that
+  thread. The controller gate must remain shared for queries: another plugin thread may already hold it while waiting
+  for the panel mutex, so replacing it with `mutex` or `recursive_mutex` would create a cross-thread lock inversion.
+  Do not invoke plugin callbacks while holding the controller gate exclusively.
+- The snapshot poller's baseline and path generation are protected by its mutex across both poll-thread and
+  panel-worker access.
+- `CVolumeEnumerator` deliberately uses a recursive mutex because synchronous enumeration can re-enter getters.
+- The icon retrieval thread enters an apartment once and idles in a COM-aware wait, never a condition variable: shell
+  icon handlers are COM objects and the apartment must stay serviceable between queries. It produces `QImage`, never
+  `QPixmap` or `QIcon`, which the UI thread builds on delivery. Requests carry a generation, so dropping the caches
+  also retires whatever was already in flight.
+- `CFileSearchEngine` retains a raw listener; its owner must wait for the search to finish before destruction.
+- `CShellOperationRunner` is owned outside the main window and drains UI events while waiting at shutdown. This
+  preserves the native owner window and avoids deadlocking shell work that still marshals through the UI thread.
+- Destroying a `CFileStatisticsScan`, `CFolderComparison` or `CFileComparator`, or cancelling a `CBatchRenameRun`, joins
+  its thread on the UI thread: closing the Statistics window or cancelling a progress dialog waits until the work
+  notices the cancellation. A statistics scan notices it between directory listings, a batch rename between items.
+- A `CFileStatisticsScan` scans on the controller's statistics pool, so it must be destroyed before the controller.
+  The GUI's Statistics window has no parent, so `~CMainWindow` deletes it with every other open tool window
+  (`CMainWindow::trackToolWindow`), and `main()` destroys the main window first.
+- A paused `CBatchRenameRun` waits on a condition variable before its next item. Cancelling and destruction set the
+  cancellation flag before waking it, so it renames nothing more.
+
+Structural lifetime constraints belong beside the relevant member declarations; preserve those comments when
+changing declaration order.
+
+Application shutdown is an explicit quiescence boundary. `main()` calls `CController::shutdown()` while the main
+window and plugin modules are still alive. The controller takes the plugin-access gate exclusively, saves final
+state, stops the volume enumerator, destroys the panels and retires their work, and establishes the empty state
+before releasing the gate and discarding queued UI work. The shared application pool stops later in the controller
+destructor, after plugin proxies have retired their tagged work, and the statistics pool with the controller's members.
+
+## File-operation handshake
+
+`CFileOperationJob`'s threading is described in `file-operations/doc/architecture.md`.
+
+## Mandatory review after concurrency changes
+
+Perform a separate invariant pass after reviewing the code and diff:
+
+1. Name every shared field and the lock or thread that owns it.
+2. Trace each flag and counter through success, cancellation, exception, and early return.
+3. Pair every wait with a guaranteed state mutation and notification under the correct mutex.
+4. Verify producers cannot outlive queues, callbacks, listeners, or captured owners.
+5. Compare concurrent behavior and accounting with the serial equivalent.
+6. For panel work, recheck task tagging, generation/path/mode validation, notification meaning, and tab-ID filtering.

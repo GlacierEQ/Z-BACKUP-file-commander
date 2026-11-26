@@ -1,5 +1,7 @@
 #include "cimageviewerplugin.h"
-#include "cimageviewerwindow.h"
+
+#include "cimageviewer.h"
+
 
 DISABLE_COMPILER_WARNINGS
 #include <QDebug>
@@ -9,25 +11,17 @@ RESTORE_COMPILER_WARNINGS
 
 bool CImageViewerPlugin::canViewFile(const QString& fileName, const QMimeType& type) const
 {
-	if (type.name().startsWith(QStringLiteral("image/")))
+	const QString mimeTypeName = type.name();
+	if (mimeTypeName.startsWith(QStringLiteral("image/")))
 		return true;
 
 	QImageReader reader(fileName);
 	return reader.canRead();
 }
 
-CFileCommanderViewerPlugin::WindowPtr<CPluginWindow> CImageViewerPlugin::viewFile(const QString& fileName)
+std::unique_ptr<CFileViewer> CImageViewerPlugin::createViewer()
 {
-	auto window = WindowPtr<CImageViewerWindow>::create();
-
-	if (window->displayImage(fileName))
-	{
-		window->adjustSize();
-	}
-	else
-		window.reset();
-
-	return window;
+	return std::make_unique<CImageViewer>(*_proxy);
 }
 
 QString CImageViewerPlugin::name() const
@@ -35,6 +29,16 @@ QString CImageViewerPlugin::name() const
 	return QObject::tr("Image viewer plugin");
 }
 
+QString CImageViewerPlugin::category() const
+{
+	return QStringLiteral("imageviewer");
+}
+
+
+uint32_t pluginInterfaceVersion()
+{
+	return PLUGIN_INTERFACE_VERSION;
+}
 
 CFileCommanderPlugin* createPlugin()
 {

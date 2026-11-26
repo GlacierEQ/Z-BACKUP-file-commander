@@ -1,6 +1,14 @@
 #pragma once
 
-#include "settingsui/csettingspage.h"
+// Submodule includes
+#include "appdialogs/csettingspage.h"
+#include "compiler/compiler_warnings_control.h"
+#include "theme/cthemecontroller.h"
+
+
+DISABLE_COMPILER_WARNINGS
+#include <QFont>
+RESTORE_COMPILER_WARNINGS
 
 #include <memory>
 
@@ -9,8 +17,6 @@ namespace Ui {
 class CSettingsPageInterface;
 }
 
-class QAbstractButton;
-
 class CSettingsPageInterface final : public CSettingsPage
 {
 public:
@@ -18,15 +24,16 @@ public:
 	~CSettingsPageInterface() override;
 
 	void acceptSettings() override;
+	void rejectSettings() override;
 
 private:
 	void updateFontInfoLabel();
-	int colorSchemeFromButton(QAbstractButton *btn);
 
 private:
 	std::unique_ptr<QFontDialog> _fontDialog;
+	// The font dialog does not hold the choice: a stylesheet change resets the font it reports
+	QFont _fileListFont;
 	Ui::CSettingsPageInterface *ui;
 
-	bool _styleChanged = false;
-	bool _colorSchemeChanged = false;
+	const CThemeController::Selection _initialThemeSelection = CThemeController::instance().selection();
 };

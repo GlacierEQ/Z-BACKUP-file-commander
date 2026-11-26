@@ -15,65 +15,66 @@
   </property>
   <widget class="QWidget" name="centralwidget">
    <layout class="QVBoxLayout" name="verticalLayout" stretch="1,0,0">
-    <property name="leftMargin">
-     <number>2</number>
-    </property>
-    <property name="topMargin">
-     <number>4</number>
-    </property>
-    <property name="rightMargin">
-     <number>2</number>
-    </property>
-    <property name="bottomMargin">
-     <number>2</number>
-    </property>
     <item>
-     <widget class="QSplitter" name="splitter">
-      <property name="frameShape">
-       <enum>QFrame::NoFrame</enum>
-      </property>
-      <property name="lineWidth">
-       <number>2</number>
-      </property>
-      <property name="midLineWidth">
-       <number>2</number>
-      </property>
+     <layout class="QVBoxLayout" name="panelsLayout">
+      <item>
+     <widget class="QSplitter" name="verticalSplitter">
       <property name="orientation">
-       <enum>Qt::Horizontal</enum>
+       <enum>Qt::Vertical</enum>
       </property>
       <property name="opaqueResize">
        <bool>false</bool>
       </property>
-      <property name="handleWidth">
-       <number>2</number>
-      </property>
       <property name="childrenCollapsible">
        <bool>false</bool>
       </property>
-      <widget class="QStackedWidget" name="leftWidget">
-       <property name="focusPolicy">
-        <enum>Qt::NoFocus</enum>
+      <widget class="QSplitter" name="splitter">
+       <property name="sizePolicy">
+        <sizepolicy hsizetype="Expanding" vsizetype="Expanding">
+         <horstretch>0</horstretch>
+         <verstretch>1</verstretch>
+        </sizepolicy>
        </property>
-       <widget class="CPanelWidget" name="leftPanel"/>
-      </widget>
-      <widget class="QStackedWidget" name="rightWidget">
-       <property name="focusPolicy">
-        <enum>Qt::NoFocus</enum>
+       <property name="frameShape">
+        <enum>QFrame::NoFrame</enum>
        </property>
-       <widget class="CPanelWidget" name="rightPanel"/>
+       <property name="lineWidth">
+        <number>2</number>
+       </property>
+       <property name="midLineWidth">
+        <number>2</number>
+       </property>
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="opaqueResize">
+        <bool>false</bool>
+       </property>
+       <property name="childrenCollapsible">
+        <bool>false</bool>
+       </property>
+       <widget class="QStackedWidget" name="leftWidget">
+        <property name="focusPolicy">
+         <enum>Qt::NoFocus</enum>
+        </property>
+        <widget class="CPanelWidget" name="leftPanel"/>
+       </widget>
+       <widget class="QStackedWidget" name="rightWidget">
+        <property name="focusPolicy">
+         <enum>Qt::NoFocus</enum>
+        </property>
+        <widget class="CPanelWidget" name="rightPanel"/>
+       </widget>
       </widget>
+      <widget class="CCommandOutputArea" name="commandOutputArea"/>
      </widget>
+      </item>
+     </layout>
     </item>
     <item>
-     <layout class="QHBoxLayout" name="horizontalLayout_2" stretch="0,0,1">
+     <layout class="QHBoxLayout" name="commandLineLayout" stretch="0,0,1">
       <item>
-       <widget class="QLabel" name="fullPath">
-        <property name="minimumSize">
-         <size>
-          <width>1</width>
-          <height>0</height>
-         </size>
-        </property>
+       <widget class="CLabelElided" name="fullPath">
         <property name="mouseTracking">
          <bool>false</bool>
         </property>
@@ -83,7 +84,7 @@
        </widget>
       </item>
       <item>
-       <widget class="QLabel" name="label">
+       <widget class="QLabel" name="_commandLinePrompt">
         <property name="text">
          <string>&gt;</string>
         </property>
@@ -93,7 +94,7 @@
        <widget class="CHistoryComboBox" name="_commandLine">
         <property name="minimumSize">
          <size>
-          <width>1</width>
+          <width>200</width>
           <height>0</height>
          </size>
         </property>
@@ -112,85 +113,64 @@
         <property name="maxVisibleItems">
          <number>25</number>
         </property>
-        <property name="insertPolicy">
-         <enum>QComboBox::InsertAtTop</enum>
-        </property>
        </widget>
       </item>
      </layout>
     </item>
     <item>
      <layout class="QHBoxLayout" name="buttons">
-      <property name="spacing">
-       <number>1</number>
-      </property>
       <item>
-       <widget class="QPushButton" name="btnView">
+       <widget class="CFunctionKeyButton" name="btnView">
         <property name="mouseTracking">
          <bool>false</bool>
         </property>
         <property name="focusPolicy">
          <enum>Qt::NoFocus</enum>
         </property>
-        <property name="text">
-         <string>F3 View</string>
-        </property>
        </widget>
       </item>
       <item>
-       <widget class="QPushButton" name="btnEdit">
+       <widget class="CFunctionKeyButton" name="btnEdit">
         <property name="mouseTracking">
          <bool>false</bool>
         </property>
         <property name="focusPolicy">
          <enum>Qt::NoFocus</enum>
         </property>
-        <property name="text">
-         <string>F4 Edit</string>
-        </property>
        </widget>
       </item>
       <item>
-       <widget class="QPushButton" name="btnCopy">
+       <widget class="CFunctionKeyButton" name="btnCopy">
         <property name="mouseTracking">
          <bool>false</bool>
         </property>
         <property name="focusPolicy">
          <enum>Qt::NoFocus</enum>
         </property>
-        <property name="text">
-         <string>F5 Copy</string>
-        </property>
        </widget>
       </item>
       <item>
-       <widget class="QPushButton" name="btnMove">
+       <widget class="CFunctionKeyButton" name="btnMove">
         <property name="mouseTracking">
          <bool>false</bool>
         </property>
         <property name="focusPolicy">
          <enum>Qt::NoFocus</enum>
         </property>
-        <property name="text">
-         <string>F6 Move</string>
-        </property>
        </widget>
       </item>
       <item>
-       <widget class="QPushButton" name="btnNewFolder">
+       <widget class="CFunctionKeyButton" name="btnNewFolder">
         <property name="mouseTracking">
          <bool>false</bool>
         </property>
         <property name="focusPolicy">
          <enum>Qt::NoFocus</enum>
         </property>
-        <property name="text">
-         <string>F7 New Folder</string>
-        </property>
        </widget>
       </item>
       <item>
-       <widget class="QPushButton" name="btnDelete">
+       <widget class="CFunctionKeyButton" name="btnDelete">
         <property name="mouseTracking">
          <bool>false</bool>
         </property>
@@ -200,16 +180,13 @@
         <property name="contextMenuPolicy">
          <enum>Qt::CustomContextMenu</enum>
         </property>
-        <property name="text">
-         <string>F8 Delete</string>
-        </property>
        </widget>
       </item>
      </layout>
     </item>
    </layout>
   </widget>
-  <widget class="QMenuBar" name="menubar">
+  <widget class="CMenuBar" name="menubar">
    <property name="geometry">
     <rect>
      <x>0</x>
@@ -226,19 +203,36 @@
     <addaction name="separator"/>
     <addaction name="actionFind"/>
     <addaction name="separator"/>
-    <addaction name="actionCopy_current_item_s_path_to_clipboard"/>
+    <addaction name="actionCopy_paths_to_clipboard"/>
     <addaction name="separator"/>
     <addaction name="actionExit"/>
    </widget>
    <widget class="QMenu" name="menuCommands">
     <property name="title">
-     <string>&amp;Tools</string>
+     <string>&amp;Commands</string>
     </property>
+    <addaction name="actionGo_back"/>
+    <addaction name="actionGo_forward"/>
+    <addaction name="actionGo_to_root"/>
+    <addaction name="actionJump_to_first_file"/>
+    <addaction name="actionGo_to_address_bar"/>
+    <addaction name="separator"/>
     <addaction name="actionOpen_Console_Here"/>
     <addaction name="actionOpen_Admin_console_here"/>
     <addaction name="separator"/>
     <addaction name="actionCalculate_occupied_space"/>
     <addaction name="actionCalculate_each_folder_s_size"/>
+    <addaction name="separator"/>
+    <addaction name="actionCompare_files"/>
+    <addaction name="actionCompare_folders"/>
+    <addaction name="separator"/>
+    <addaction name="actionBatch_rename"/>
+   </widget>
+   <widget class="QMenu" name="menuPrograms">
+    <property name="title">
+     <string>&amp;Programs</string>
+    </property>
+    <addaction name="actionConfigure_programs"/>
    </widget>
    <widget class="QMenu" name="menuOptions">
     <property name="title">
@@ -255,6 +249,7 @@
     <addaction name="separator"/>
     <addaction name="action_Show_hidden_files"/>
     <addaction name="actionShowAllFiles"/>
+    <addaction name="actionGoToFileLocation"/>
     <addaction name="separator"/>
     <addaction name="actionQuick_view"/>
     <addaction name="actionFilter_items"/>
@@ -264,6 +259,24 @@
      <string>&amp;Selection</string>
     </property>
     <addaction name="action_Invert_selection"/>
+    <addaction name="action_Select_by_pattern"/>
+    <addaction name="action_Deselect_by_pattern"/>
+    <addaction name="action_Select_by_extension"/>
+   </widget>
+   <widget class="QMenu" name="menuTabs">
+    <property name="title">
+     <string>Ta&amp;bs</string>
+    </property>
+    <addaction name="actionNew_Tab"/>
+    <addaction name="actionDuplicate_Tab"/>
+    <addaction name="actionClose_Tab"/>
+    <addaction name="actionClose_All_Other_Tabs"/>
+    <addaction name="actionReopen_Closed_Tab"/>
+    <addaction name="separator"/>
+    <addaction name="actionNext_Tab"/>
+    <addaction name="actionPrevious_Tab"/>
+    <addaction name="separator"/>
+    <addaction name="actionOpen_Folder_Under_Cursor_in_New_Tab"/>
    </widget>
    <widget class="QMenu" name="menu_Help">
     <property name="title">
@@ -271,12 +284,15 @@
     </property>
     <addaction name="action_Check_for_updates"/>
     <addaction name="separator"/>
+    <addaction name="action_Report_a_bug"/>
     <addaction name="actionAbout"/>
    </widget>
    <addaction name="menuFiles"/>
    <addaction name="menuSelection"/>
+   <addaction name="menuTabs"/>
    <addaction name="menu_View"/>
    <addaction name="menuCommands"/>
+   <addaction name="menuPrograms"/>
    <addaction name="menuOptions"/>
    <addaction name="menu_Help"/>
   </widget>
@@ -309,6 +325,14 @@
     <string>Ctrl+B</string>
    </property>
   </action>
+  <action name="actionGoToFileLocation">
+   <property name="text">
+    <string>&amp;Go to file location</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+G</string>
+   </property>
+  </action>
   <action name="action_Settings">
    <property name="text">
     <string>&amp;Settings...</string>
@@ -336,6 +360,29 @@
     <string>Ctrl+L</string>
    </property>
   </action>
+  <action name="actionCompare_files">
+   <property name="text">
+    <string>Compare files by contents</string>
+   </property>
+  </action>
+  <action name="actionCompare_folders">
+   <property name="text">
+    <string>Compare folders by contents</string>
+   </property>
+  </action>
+  <action name="actionBatch_rename">
+   <property name="text">
+    <string>Batch rename...</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+M</string>
+   </property>
+  </action>
+  <action name="actionConfigure_programs">
+   <property name="text">
+    <string>&amp;Configure...</string>
+   </property>
+  </action>
   <action name="actionQuick_view">
    <property name="text">
     <string>Quick view</string>
@@ -350,6 +397,30 @@
    </property>
    <property name="shortcut">
     <string>*</string>
+   </property>
+  </action>
+  <action name="action_Select_by_pattern">
+   <property name="text">
+    <string>&amp;Select by pattern...</string>
+   </property>
+   <property name="shortcut">
+    <string>Num++</string>
+   </property>
+  </action>
+  <action name="action_Deselect_by_pattern">
+   <property name="text">
+    <string>&amp;Deselect by pattern...</string>
+   </property>
+   <property name="shortcut">
+    <string>Num+-</string>
+   </property>
+  </action>
+  <action name="action_Select_by_extension">
+   <property name="text">
+    <string>Select files with the same &amp;extension</string>
+   </property>
+   <property name="shortcut">
+    <string>Alt+Num++</string>
    </property>
   </action>
   <action name="actionFull_screen_mode">
@@ -382,6 +453,11 @@
     <string>Tablet mode</string>
    </property>
   </action>
+  <action name="action_Report_a_bug">
+   <property name="text">
+    <string>&amp;Report a bug...</string>
+   </property>
+  </action>
   <action name="actionAbout">
    <property name="text">
     <string>&amp;About...</string>
@@ -400,9 +476,9 @@
     <string>Alt+Shift+F2</string>
    </property>
   </action>
-  <action name="actionCopy_current_item_s_path_to_clipboard">
+  <action name="actionCopy_paths_to_clipboard">
    <property name="text">
-    <string>&amp;Copy current item's path to clipboard</string>
+    <string>&amp;Copy path(s) to clipboard</string>
    </property>
    <property name="shortcut">
     <string>Ctrl+Shift+X</string>
@@ -424,12 +500,130 @@
     <string>Ctrl+Shift+L</string>
    </property>
   </action>
+  <action name="actionJump_to_first_file">
+   <property name="text">
+    <string>Jump to first file</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Home</string>
+   </property>
+  </action>
+  <action name="actionGo_back">
+   <property name="text">
+    <string>&amp;Back</string>
+   </property>
+   <property name="shortcut">
+    <string>Alt+Left</string>
+   </property>
+  </action>
+  <action name="actionGo_forward">
+   <property name="text">
+    <string>&amp;Forward</string>
+   </property>
+   <property name="shortcut">
+    <string>Alt+Right</string>
+   </property>
+  </action>
+  <action name="actionGo_to_root">
+   <property name="text">
+    <string>Go to &amp;root</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+/</string>
+   </property>
+  </action>
+  <action name="actionGo_to_address_bar">
+   <property name="text">
+    <string>Go to &amp;address bar</string>
+   </property>
+   <property name="shortcut">
+    <string>Alt+D</string>
+   </property>
+  </action>
+  <action name="actionNew_Tab">
+   <property name="text">
+    <string>&amp;New Tab</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+T</string>
+   </property>
+  </action>
+  <action name="actionClose_Tab">
+   <property name="text">
+    <string>&amp;Close Tab</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+W</string>
+   </property>
+  </action>
+  <action name="actionReopen_Closed_Tab">
+   <property name="text">
+    <string>&amp;Reopen Closed Tab</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Shift+T</string>
+   </property>
+  </action>
+  <action name="actionDuplicate_Tab">
+   <property name="text">
+    <string>&amp;Duplicate Tab</string>
+   </property>
+  </action>
+  <action name="actionClose_All_Other_Tabs">
+   <property name="text">
+    <string>Close &amp;All Other Tabs</string>
+   </property>
+  </action>
+  <action name="actionNext_Tab">
+   <property name="text">
+    <string>Ne&amp;xt Tab</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Tab</string>
+   </property>
+  </action>
+  <action name="actionPrevious_Tab">
+   <property name="text">
+    <string>&amp;Previous Tab</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Shift+Tab</string>
+   </property>
+  </action>
+  <action name="actionOpen_Folder_Under_Cursor_in_New_Tab">
+   <property name="text">
+    <string>&amp;Open Folder Under Cursor in New Tab</string>
+   </property>
+   <property name="shortcut">
+    <string>Ctrl+Up</string>
+   </property>
+  </action>
  </widget>
  <customwidgets>
+  <customwidget>
+   <class>CCommandOutputArea</class>
+   <extends>QSplitter</extends>
+   <header>commandoutput/ccommandoutputarea.h</header>
+  </customwidget>
+  <customwidget>
+   <class>CFunctionKeyButton</class>
+   <extends>QPushButton</extends>
+   <header>functionkeybar/cfunctionkeybutton.h</header>
+  </customwidget>
   <customwidget>
    <class>CHistoryComboBox</class>
    <extends>QComboBox</extends>
    <header>widgets/chistorycombobox.h</header>
+  </customwidget>
+  <customwidget>
+   <class>CLabelElided</class>
+   <extends>QLabel</extends>
+   <header>widgets/clabelelided.h</header>
+  </customwidget>
+  <customwidget>
+   <class>CMenuBar</class>
+   <extends>QMenuBar</extends>
+   <header>widgets/cmenubar.h</header>
   </customwidget>
   <customwidget>
    <class>CPanelWidget</class>

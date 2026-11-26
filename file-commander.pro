@@ -1,21 +1,35 @@
 TEMPLATE = subdirs
 
-SUBDIRS = qt_app qtutils text_encoding_detector file_commander_core autoupdater cpputils image-processing cpp-template-utils thin_io textviewerplugin imageviewerplugin filecomparisonplugin
+SUBDIRS = textviewerplugin qutepart imageviewerplugin csvviewerplugin qt_app qtutils text_encoding_detector file_commander_core pluginapi fileoperations fileoperationsui autoupdater cpputils image-processing cpp-template-utils thin_io tvision fcterm
 
 autoupdater.subdir = github-releases-autoupdater
 
 text_encoding_detector.subdir = text-encoding-detector/text-encoding-detector
 
+fileoperations.subdir = file-operations/libraries/fileoperations
+fileoperationsui.subdir = file-operations/libraries/fileoperationsui
+
+# Everything linking core also links fileoperations and thin_io: core calls into both.
 imageviewerplugin.subdir = plugins/viewer/imageviewer
-imageviewerplugin.depends = file_commander_core image-processing qtutils
+imageviewerplugin.depends = pluginapi file_commander_core fileoperations image-processing qtutils thin_io cpputils
+
+qutepart.subdir = plugins/viewer/textviewer/qutepart
 
 textviewerplugin.subdir = plugins/viewer/textviewer
-textviewerplugin.depends = file_commander_core text_encoding_detector qtutils
+textviewerplugin.depends = qutepart pluginapi file_commander_core fileoperations text_encoding_detector qtutils thin_io cpputils
 
-filecomparisonplugin.subdir = plugins/tools/filecomparisonplugin
-filecomparisonplugin.depends = qtutils file_commander_core
+csvviewerplugin.subdir = plugins/viewer/csvviewer
+csvviewerplugin.depends = pluginapi file_commander_core fileoperations text_encoding_detector qtutils thin_io cpputils
 
 file_commander_core.subdir = file-commander-core
 
+pluginapi.subdir = file-commander-core/pluginapi
+
+tvision.subdir = tui/tvision
+
+# The terminal UI
+fcterm.subdir = tui/app
+fcterm.depends = tvision file_commander_core fileoperations thin_io cpputils
+
 qt_app.subdir  = qt-app
-qt_app.depends = file_commander_core qtutils imageviewerplugin textviewerplugin autoupdater image-processing filecomparisonplugin
+qt_app.depends = pluginapi file_commander_core fileoperations fileoperationsui qtutils imageviewerplugin textviewerplugin csvviewerplugin autoupdater image-processing thin_io cpputils

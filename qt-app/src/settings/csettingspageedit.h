@@ -1,6 +1,7 @@
 #pragma once
 
-#include "settingsui/csettingspage.h"
+// Submodule includes
+#include "appdialogs/csettingspage.h"
 
 namespace Ui {
 class CSettingsPageEdit;

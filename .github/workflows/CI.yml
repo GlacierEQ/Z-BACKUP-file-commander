@@ -1,6 +1,17 @@
 name: CI
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches-ignore: [gh-pages]  # metrics commits to gh-pages must not re-trigger CI
+    tags: ['**']                 # but keep tag pushes so the create-release job still runs
+  pull_request:
+  workflow_dispatch:
+
+# github-action-benchmark pushes the metrics history to the gh-pages branch.
+permissions:
+  contents: write
+  deployments: write
+  pull-requests: read   # dorny/paths-filter reads the changed-files list on PRs
 
 env:
   # Path to the solution file relative to the root of the project.
@@ -12,36 +23,60 @@ env:
   BUILD_CONFIGURATION: Release
 
 jobs:
+  changes:
+    name: Detect test-relevant changes
+    runs-on: ubuntu-latest
+    outputs:
+      # A manual (workflow_dispatch) run always counts as test-relevant; otherwise defer to the path filter.
+      tests_relevant: ${{ steps.filter.outputs.tests_relevant == 'true' || github.event_name == 'workflow_dispatch' }}
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Detect test-relevant changes
+      uses: dorny/paths-filter@v4
+      id: filter
+      with:
+        filters: |
+          tests_relevant:
+            - 'file-commander-core/src/**'
+            - 'file-commander-core/core-tests/**'
+            - 'qt-app/src/**'          # compiled by the gui-tests target (typed prompt, dialog, launch routing)
+            - 'qt-app/gui-tests/**'
+            - 'plugins/viewer/csvviewer/**'
+            - 'tui/**'                 # the terminal UI suite builds and drives fcterm
+            # The submodules the suites link: a bump changes the gitlink path itself, never files under it
+            - 'tvision'
+            - 'cpputils'
+            - 'cpp-template-utils'
+            - 'file-operations'
+            - 'qtutils'
+            - 'thin_io'
+            - 'scripts/**'
+            - '.github/workflows/CI.yml'
+            - 'global.pri'
+            - 'file-commander-core/config.pri'
+            - 'file-commander-core/core.pri'
+            - 'file-commander-core/file-commander-core.pro'
+
   build:
-    name: Build & test on ${{ matrix.os }} with ${{ matrix.compiler }}
+    name: Build app & installer on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-14, windows-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, windows-latest]
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: 1 # The runners have no FUSE
+      SCREENSHOT_DIR: FileCommander-${{ startsWith(matrix.os, 'macos') && 'mac' || 'linux' }}-screenshots
+      # polarity:name per screenshot. Of a light and a dark theme that differ only in colours, one.
+      SCREENSHOT_THEMES: dark:Cobalt dark:Blueprint light:Meadow light:Ledger dark:Dusk light:Greenbar dark:Departures light:Notebook dark:Arcade
 
     steps:
     - name: Checkout
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         submodules: recursive
-
-    - name: Sys info
-      if: startsWith(matrix.os, 'windows')
-      shell: pwsh
-      run: |
-        $cpu = Get-CimInstance Win32_Processor
-        $mem = Get-CimInstance Win32_ComputerSystem
-
-        $cpu | ForEach-Object {
-          Write-Host "CPU: $($_.Name)"
-          Write-Host "  Cores: $($_.NumberOfCores)"
-          Write-Host "  Logical processors: $($_.NumberOfLogicalProcessors)"
-          Write-Host "  Max clock (MHz): $($_.MaxClockSpeed)"
-        }
-
-        $totalRamGB = [Math]::Round($mem.TotalPhysicalMemory / 1GB, 2)
-        Write-Host "RAM: $totalRamGB GB"
 
     - name: Sys info
       if: "startsWith(matrix.os, 'mac')"
@@ -55,114 +90,418 @@ jobs:
       run: |
         lscpu
 
-    - name: Github environment
-      run: echo '${{ toJSON(github) }}'
-
-    - name: Install Qt
+    - name: LOC count - app
       if: "startsWith(matrix.os, 'windows')"
+      shell: pwsh
+      run: |
+        winget install --id AlDanial.Cloc --exact --silent --accept-package-agreements --accept-source-agreements
+        "$env:LOCALAPPDATA\Microsoft\WinGet\Links" >> $env:GITHUB_PATH
+
+        $loc = (cloc --include-lang="C,C++,C/C++ Header" --strip-str-comments --exclude-dir=tests,bin,build,.git,3rdparty,trigramfrequencytables,gui-tests,core-tests,tvision --json --quiet ./qt-app/ ./plugins/ ./file-commander-core/ ./tui/ | ConvertFrom-Json).SUM.code
+        "App C/C++ code: $loc LOC"
+        "LOC_APP=$loc" >> $env:GITHUB_ENV
+
+    - name: LOC count - libs
+      if: "startsWith(matrix.os, 'windows')"
+      shell: pwsh
+      run: |
+        $loc = (cloc --include-lang="C,C++,C/C++ Header" --strip-str-comments --exclude-dir=tests,bin,build,.git,3rdparty,trigramfrequencytables,qt-app,plugins,file-commander-core,tui,tvision --json --quiet . | ConvertFrom-Json).SUM.code
+        "Libs C/C++ code: $loc LOC"
+        "LOC_LIBS=$loc" >> $env:GITHUB_ENV
+
+    # The action's default arch per runner: linux_gcc_64 / linux_gcc_arm64, clang_64
+    - name: Mac and Linux - install Qt
+      if: "!startsWith(matrix.os, 'windows')"
       uses: jurplel/install-qt-action@v4
       with:
-        version: '6.9.*'
+        version: '6.12.1'
         target: desktop
-        arch: 'win64_msvc2022_64'
         archives: 'qtbase icu qtsvg'
         modules: 'qt5compat qtimageformats'
         cache: 'true'
 
-    - name: Install Qt
-      if: "startsWith(matrix.os, 'ubuntu')"
-      uses: jurplel/install-qt-action@v4
-      with:
-        version: '6.9.*'
-        target: desktop
-        arch: 'linux_gcc_64'
-        archives: 'qtbase icu qtsvg'
-        modules: 'qt5compat qtimageformats'
-        cache: 'true'
-
-
-    - name: Install Qt
-      if: "startsWith(matrix.os, 'macos')"
-      uses: jurplel/install-qt-action@v4
-      with:
-        version: '6.9.*'
-        target: desktop
-        arch: 'clang_64'
-        archives: 'qtbase icu qtsvg'
-        modules: 'qt5compat qtimageformats'
-        cache: 'true'
-
-    - name: Windows - setup MSBuild
+    # The trimmed kit released by VioletGiraffe/qt-for-win
+    - name: Windows - install Qt
       if: startsWith(matrix.os, 'windows')
-      uses: microsoft/setup-msbuild@v2
+      shell: pwsh
+      run: |
+        $archive = Join-Path $env:RUNNER_TEMP 'qt.7z'
+        Invoke-WebRequest 'https://github.com/VioletGiraffe/qt-for-win/releases/download/6.12.1/qt-6.12.1-msvc2022_64.7z' -OutFile $archive
+        7z x $archive "-o$env:RUNNER_TEMP\Qt" | Out-Null
+        if ($LASTEXITCODE) { throw "7z failed with exit code $LASTEXITCODE" }
+        "QT_ROOT_DIR=$env:RUNNER_TEMP\Qt" >> $env:GITHUB_ENV
+        "$env:RUNNER_TEMP\Qt\bin" >> $env:GITHUB_PATH
+
+    - name: Setup MSVC Developer Command Prompt
+      if: startsWith(matrix.os, 'windows')
+      uses: ilammy/msvc-dev-cmd@v1
 
     - name: Windows - building main installer
       if: startsWith(matrix.os, 'windows')
       shell: cmd
       run: |
         %QT_ROOT_DIR%\bin\qmake.exe -v
-        set QTDIR64=%QT_ROOT_DIR%
-        cd installer\windows\
-        create_installer.bat
-        cd ..\..
-        xcopy /R /Y .\installer\windows\binaries\64\msvcr\* .\bin\release\x64\
-        xcopy /R /Y .\installer\windows\binaries\64\Qt\* .\bin\release\x64\
+        installer\windows\create_installer.bat
 
     - name: Mac
       if: startsWith(matrix.os, 'macos')
-      working-directory: ${{env.GITHUB_WORKSPACE}}
       run: |
         clang --version
-        ./installer/mac/create_dmg.sh $QT_ROOT_DIR
+        ./installer/mac/create_dmg.sh
 
-    - name: Linux
+    - name: Linux - install build dependencies
       if: startsWith(matrix.os, 'ubuntu')
-      working-directory: ${{env.GITHUB_WORKSPACE}}
       run: |
-        export QT_DEBUG_PLUGINS=1
-        sudo apt update -y; sudo apt install -qq gcc-12 g++-12 libglu1-mesa-dev libx11-xcb-dev '^libxcb*' '^libxkb*' libfuse2
-        sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-12 50
-        sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-12 50
+        sudo apt update -y; sudo apt install -qq gcc-14 g++-14 libglu1-mesa-dev libx11-xcb-dev '^libxcb*' '^libxkb*' libncurses-dev
+        sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-14 50
+        sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-14 50
         g++ --version
-        export PATH=$QT_ROOT_DIR/bin/:$PATH
-        wget -c -nv "https://github.com/probonopd/linuxdeployqt/releases/download/7/linuxdeployqt-7-x86_64.AppImage"
-        chmod a+x linuxdeployqt-7-x86_64.AppImage
-        unset QTDIR; unset QT_PLUGIN_PATH ; unset LD_LIBRARY_PATH
-        $QT_ROOT_DIR/bin/qmake -r CONFIG+=release
-        make -j
-        # Linux: building AppImage
-        cp ./qt-app/resources/icon.png ./bin/release/x64/
-        cp ./installer/linux/file_commander.desktop ./bin/release/x64/
-        export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${QT_ROOT_DIR}/lib/
-        sudo ldconfig
-        ./linuxdeployqt-7-x86_64.AppImage ./bin/release/x64/FileCommander -appimage -unsupported-allow-new-glibc -bundle-non-qt-libs -qmake=$QT_ROOT_DIR/bin/qmake -extra-plugins=platforms/,iconengines/,imageformats/,tls/,networkinformation/,platformthemes/,wayland-decoration-client/,wayland-graphics-integration-client/,wayland-shell-integration -executable=./bin/release/x64/libplugin_filecomparison.so.1.0.0 -executable=./bin/release/x64/libplugin_imageviewer.so.1.0.0 -executable=./bin/release/x64/libplugin_textviewer.so.1.0.0
-        ls -Ac
-        mv ./File_Commander*.AppImage ./FileCommander.AppImage
+
+    - name: Linux - build
+      if: startsWith(matrix.os, 'ubuntu')
+      run: ./scripts/build_app.sh
+
+    - name: Linux - building AppImage
+      if: startsWith(matrix.os, 'ubuntu')
+      run: |
+        arch=$(uname -m)
+        for tool in linuxdeploy linuxdeploy-plugin-qt; do
+          wget -nv "https://github.com/linuxdeploy/$tool/releases/download/continuous/$tool-$arch.AppImage"
+          chmod a+x "$tool-$arch.AppImage"
+        done
+        # installer/linux/pack_appimage.sh packs both AppImages with it
+        wget -nv "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$arch.AppImage"
+        chmod a+x "appimagetool-$arch.AppImage"
+        # CPluginEngine looks for the plugins in the executable's directory
+        mkdir -p AppDir/usr/bin
+        cp ./bin/release/libplugin_*.so.1.0.0 AppDir/usr/bin/
+        export QMAKE=$QT_ROOT_DIR/bin/qmake
+        # Modules the app does not link: svg for the SVG icon engine, waylandcompositor for the Wayland client plugins
+        export EXTRA_QT_MODULES='svg;waylandcompositor'
+        export EXTRA_PLATFORM_PLUGINS=$(find "$QT_ROOT_DIR/plugins/platforms" -name 'libqwayland*.so' -printf '%f;')
+        export DEPLOY_PLATFORM_THEMES=1
+        # Older updaters take the first .AppImage in GitHub's name-sorted asset list: the x86_64 name must sort first
+        if [ "$arch" = x86_64 ]; then output=FileCommander.AppImage; else output=FileCommander.arm64.AppImage; fi
+        # The terminal UI too: AppRun starts it for --tui and where no display is set
+        ./linuxdeploy-$arch.AppImage --appdir AppDir --executable ./bin/release/FileCommander --executable ./bin/release/fcterm \
+          --deploy-deps-only AppDir/usr/bin --custom-apprun ./installer/linux/AppRun \
+          --desktop-file ./installer/linux/file_commander.desktop --icon-file ./qt-app/resources/file_commander.png --plugin qt
+        sh ./installer/linux/pack_appimage.sh AppDir "$output"
+        echo "APPIMAGE_FILE=$output" >> "$GITHUB_ENV"
+
+    # The terminal UI, with QtCore only: a server without a desktop has none of the GUI's libraries
+    - name: Linux - building the terminal UI AppImage
+      if: startsWith(matrix.os, 'ubuntu')
+      run: |
+        arch=$(uname -m)
+        export QMAKE=$QT_ROOT_DIR/bin/qmake
+        if [ "$arch" = x86_64 ]; then output=fcterm.AppImage; else output=fcterm.arm64.AppImage; fi
+        ./linuxdeploy-$arch.AppImage --appdir TerminalAppDir --executable ./bin/release/fcterm \
+          --desktop-file ./installer/linux/fcterm.desktop --icon-file ./qt-app/resources/file_commander.png --plugin qt
+        sh ./installer/linux/pack_appimage.sh TerminalAppDir "$output"
+        echo "TERMINAL_APPIMAGE_FILE=$output" >> "$GITHUB_ENV"
+
+    - name: Binary sizes - Windows
+      if: startsWith(matrix.os, 'windows')
+      shell: pwsh
+      run: |
+        # Sizes of our own binaries (app, terminal UI, every plugin)
+        $exe = Get-Item "bin\release\FileCommander.exe"
+        foreach ($b in @($exe, (Get-Item "bin\release\fcterm.exe")) + (Get-ChildItem "bin\release\plugin_*.dll")) {
+          "{0,10:N2} KB  {1}" -f ($b.Length / 1KB), $b.Name
+        }
+
+        # Per-PE-section on-disk sizes from the "size of raw data" field of each SECTION HEADER.
+        # dumpbin is on PATH via the earlier MSVC dev-cmd step.
+        $name = $null
+        $sections = @()
+        foreach ($line in (dumpbin /headers $exe.FullName)) {
+          if     ($line -match '^\s+(\S+) name$')                                 { $name = $Matches[1] }
+          elseif ($line -match '^\s+([0-9A-Fa-f]+) size of raw data$' -and $name) {
+            $sections += [pscustomobject]@{ Name = $name; KB = [math]::Round([Convert]::ToInt64($Matches[1], 16) / 1KB, 2) }
+            $name = $null
+          }
+        }
+        $sections = $sections | Sort-Object KB -Descending
+        $sections | Format-Table Name, KB -AutoSize
+
+        "EXE_KB=$([math]::Round($exe.Length / 1KB, 2))" >> $env:GITHUB_ENV
+        "FCTERM_KB=$([math]::Round((Get-Item 'bin\release\fcterm.exe').Length / 1KB, 2))" >> $env:GITHUB_ENV
+        "IMAGEVIEWER_KB=$([math]::Round((Get-Item 'bin\release\plugin_imageviewer.dll').Length / 1KB, 2))" >> $env:GITHUB_ENV
+        "TEXTVIEWER_KB=$([math]::Round((Get-Item 'bin\release\plugin_textviewer.dll').Length / 1KB, 2))" >> $env:GITHUB_ENV
+        "CSVVIEWER_KB=$([math]::Round((Get-Item 'bin\release\plugin_csvviewer.dll').Length / 1KB, 2))" >> $env:GITHUB_ENV
+        # Per-section charts cover the main executable only.
+        "SECTIONS_JSON=$($sections | ConvertTo-Json -Compress -AsArray)" >> $env:GITHUB_ENV
+
+    # Record LOC, exe size + per-section sizes to the gh-pages history and regenerate the chart.
+    # Only on pushes to master so PRs/forks don't write history (and forks lack a write token).
+    - name: Assemble metrics data
+      if: github.event_name == 'push' && github.ref == 'refs/heads/master' && startsWith(matrix.os, 'windows')
+      shell: pwsh
+      run: |
+        $data = @(
+          @{ name = 'Lines of code (app)';         unit = 'LOC'; value = [int]$env:LOC_APP  }
+          @{ name = 'Lines of code (libs)';        unit = 'LOC'; value = [int]$env:LOC_LIBS }
+          @{ name = 'FileCommander.exe size';      unit = 'KB';  value = [double]$env:EXE_KB }
+          @{ name = 'fcterm.exe size';             unit = 'KB';  value = [double]$env:FCTERM_KB }
+          @{ name = 'plugin_imageviewer.dll size'; unit = 'KB';  value = [double]$env:IMAGEVIEWER_KB }
+          @{ name = 'plugin_textviewer.dll size';  unit = 'KB';  value = [double]$env:TEXTVIEWER_KB }
+          @{ name = 'plugin_csvviewer.dll size';   unit = 'KB';  value = [double]$env:CSVVIEWER_KB }
+        )
+
+        # FileCommander.exe's PE sections, measured by the earlier size step. Each becomes its own chart; .msvcjmc is skipped.
+        foreach ($s in ($env:SECTIONS_JSON | ConvertFrom-Json) | Where-Object Name -ne '.msvcjmc') {
+          $data += @{ name = "Section $($s.Name)"; unit = 'KB'; value = $s.KB }
+        }
+
+        $data | ConvertTo-Json -AsArray | Out-File -FilePath metrics.json -Encoding utf8
+        Get-Content metrics.json
+
+    - name: Update metrics history & chart (gh-pages)
+      if: github.event_name == 'push' && github.ref == 'refs/heads/master' && startsWith(matrix.os, 'windows')
+      uses: benchmark-action/github-action-benchmark@v1
+      with:
+        name: File Commander metrics
+        tool: customSmallerIsBetter
+        output-file-path: metrics.json
+        benchmark-data-dir-path: dev/metrics  # where data.js + index.html live on gh-pages (default: dev/bench)
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+        auto-push: true
+        # Don't treat a change as a regression
+        comment-on-alert: false
+        fail-on-alert: false
+
+    # Sizes of our own binaries (app, terminal UI, every plugin), excluding the Qt/system libs the deploy tools copy into bin/.
+    - name: Binary sizes - Mac
+      if: startsWith(matrix.os, 'macos')
+      run: |
+        cd bin/release
+        for f in FileCommander.app/Contents/MacOS/FileCommander FileCommander.app/Contents/MacOS/fcterm libplugin_*.dylib; do
+          [ -f "$f" ] && [ ! -L "$f" ] || continue
+          awk -v b="$(wc -c < "$f")" -v n="$f" 'BEGIN { printf "%10.2f KB  %s\n", b/1024, n }'
+        done
+
+    - name: Binary sizes - Linux
+      if: startsWith(matrix.os, 'ubuntu')
+      run: |
+        cd bin/release
+        for f in FileCommander fcterm libplugin_*.so.*; do
+          [ -f "$f" ] && [ ! -L "$f" ] || continue
+          awk -v b="$(wc -c < "$f")" -v n="$f" 'BEGIN { printf "%10.2f KB  %s\n", b/1024, n }'
+        done
 
     - name: Test launch
       if: startsWith(matrix.os, 'macos')
-      run: ./bin/release/x64/FileCommander.app/Contents/MacOS/FileCommander --test-launch
-      
+      run: |
+        # The Qt install's paths would hide Qt plugins missing from the bundle
+        unset QT_PLUGIN_PATH QML2_IMPORT_PATH
+        # Shows that frameworks resolve into the bundle, not into the Qt install
+        otool -l bin/release/FileCommander.app/Contents/MacOS/FileCommander | grep -A2 LC_RPATH
+        otool -l bin/release/FileCommander.app/Contents/MacOS/fcterm | grep -A2 LC_RPATH
+        plugins=$(find bin/release -maxdepth 1 -name 'libplugin_*' -type f | wc -l | tr -d ' ')
+        ./bin/release/FileCommander.app/Contents/MacOS/FileCommander --test-launch=$plugins
+
     - name: Test launch
       if: startsWith(matrix.os, 'ubuntu')
       run: |
-        xvfb-run --auto-servernum ./bin/release/x64/FileCommander --test-launch
+        # The Qt install's paths would hide libraries and plugins missing from the AppImage
+        unset LD_LIBRARY_PATH QT_PLUGIN_PATH
+        plugins=$(find bin/release -maxdepth 1 -name 'libplugin_*' -type f | wc -l)
+        xvfb-run --auto-servernum "./$APPIMAGE_FILE" --test-launch=$plugins
+        # The terminal UI's help names --settings-dir: without a display, and with --tui under one
+        env -u DISPLAY -u WAYLAND_DISPLAY "./$APPIMAGE_FILE" --help | grep -- --settings-dir
+        xvfb-run --auto-servernum "./$APPIMAGE_FILE" --tui --help | grep -- --settings-dir
+
+    # The screenshots are for manual review of the look; not a gate, so a failed capture holds back neither the build nor a release.
+    # The home folder of the screenshot runs: both panels open on it.
+    - name: Screenshot sample files
+      if: matrix.os == 'ubuntu-24.04' || startsWith(matrix.os, 'macos')
+      run: |
+        sample="$RUNNER_TEMP/screenshot-home"
+        mkdir -p "$sample"/{Documents,Music,Pictures,Projects}
+        # .qqqx: a type no program claims
+        for name in notes.txt report.pdf photo.jpg diagram.png logo.svg archive.zip backup.tar.gz script.sh program.py main.cpp \
+                    data.csv page.html song.mp3 movie.mp4 slides.odp table.ods unknown.qqqx; do
+          head -c $((RANDOM * 8)) /dev/urandom > "$sample/$name"
+        done
+
+    - name: Screenshot - Linux
+      if: matrix.os == 'ubuntu-24.04'
+      continue-on-error: true
+      run: |
+        sudo apt-get install -qq breeze-icon-theme imagemagick x11-utils xdotool
+        # A hook that sets QT_QPA_PLATFORMTHEME overrides the one below
+        tail -n +1 AppDir/apprun-hooks/*.sh || echo "No AppRun hooks"
+        export HOME="$RUNNER_TEMP/screenshot-home" XDG_CONFIG_HOME="$RUNNER_TEMP/screenshot-home/.config"
+        mkdir -p "$XDG_CONFIG_HOME/GitHubSoft" "$SCREENSHOT_DIR"
+        # Under Xvfb no desktop sets an icon theme; Qt's KDE platform theme defaults to Breeze
+        export QT_QPA_PLATFORMTHEME=kde KDE_SESSION_VERSION=6
+        unset LD_LIBRARY_PATH QT_PLUGIN_PATH
+        for theme in $SCREENSHOT_THEMES; do
+          scheme=${theme%%:*} name=${theme#*:}
+          # Fresh settings with the theme, no update check and no desktop entry question: either would be a second window that xdotool could pick
+          if [ "$scheme" = dark ]; then themeKey=DarkTheme; else themeKey=LightTheme; fi
+          printf '[Other]\nUpdateChecking\\CheckAutomatically=false\n\n[Theme]\nColorScheme=%s\n%s=%s\n\n[desktopEntry]\noffered=true\n' "$scheme" "$themeKey" "$name" \
+            > "$XDG_CONFIG_HOME/GitHubSoft/File Commander.conf"
+          export SCREENSHOT_FILE="$SCREENSHOT_DIR/$name.png"
+          # The window opens at half the screen on first launch: 1280x800
+          # FileCommander: the window's ICCCM instance name, from the executable name
+          xvfb-run --auto-servernum --server-args='-screen 0 2560x1600x24' bash -eu -c '
+            "./$APPIMAGE_FILE" &
+            app=$!
+            if window=$(timeout 60 xdotool search --sync --onlyvisible --limit 1 --classname "^FileCommander$"); then
+              sleep 5 # The file lists and their icons fill in after the window shows
+            else
+              echo "::warning title=Screenshot::No visible FileCommander window within 60 s: the whole screen is captured instead"
+              window=root
+            fi
+            # Every window with its WM_CLASS, for when the search above picked the wrong one or none
+            xwininfo -root -tree
+            import -window "$window" "$SCREENSHOT_FILE"
+            kill "$app"
+            wait "$app" || true' || echo "::warning title=Screenshot::No screenshot of $name"
+        done
+
+    - name: Screenshot - Mac
+      if: startsWith(matrix.os, 'macos')
+      continue-on-error: true
+      timeout-minutes: 5 # A permission prompt would wait for a click forever
+      run: |
+        domain="com.githubsoft.File Commander"
+        # The settings stay in the user's own Library: macOS keeps them there whatever HOME says
+        export HOME="$RUNNER_TEMP/screenshot-home"
+        unset QT_PLUGIN_PATH QML2_IMPORT_PATH
+        mkdir -p "$SCREENSHOT_DIR"
+        for theme in $SCREENSHOT_THEMES; do
+          scheme=${theme%%:*} name=${theme#*:}
+          # Fresh settings with the theme, and no update check: its dialog would be a second window
+          if [ "$scheme" = dark ]; then themeKey=Theme.DarkTheme; else themeKey=Theme.LightTheme; fi
+          defaults delete "$domain" || true
+          defaults write "$domain" Other.UpdateChecking.CheckAutomatically -bool false
+          defaults write "$domain" Theme.ColorScheme -string "$scheme"
+          defaults write "$domain" "$themeKey" -string "$name"
+          ./bin/release/FileCommander.app/Contents/MacOS/FileCommander &
+          app=$!
+          sleep 10 # Startup, then the file lists and their icons
+          # Without the Screen Recording permission, the capture holds the desktop but no window of the app
+          screencapture -x "$SCREENSHOT_DIR/$name.png" || echo "::warning title=Screenshot::No screenshot of $name"
+          kill "$app"
+          wait "$app" || true
+        done
+
+    # Uploads whatever was captured, even if the step then failed. Zipped: an unarchived artifact holds a single file.
+    - name: Archive the screenshots
+      id: screenshot-upload
+      if: hashFiles(format('{0}/*.png', env.SCREENSHOT_DIR)) != ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ env.SCREENSHOT_DIR }}
+        path: ${{ env.SCREENSHOT_DIR }}
+        if-no-files-found: error
+
+    - name: Link the screenshots from the summary
+      if: steps.screenshot-upload.outcome == 'success'
+      run: echo "[${{ runner.os }} screenshots](${{ steps.screenshot-upload.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"
 
     - name: Test launch
-      if: startsWith(matrix.os, 'widows')
+      if: startsWith(matrix.os, 'windows')
       run: |
-        .\bin\release\x64\FileCommander.exe --test-launch  
+        $plugins = (Get-ChildItem bin\release\plugin_*.dll).Count
+        # A GUI-subsystem exe: -Wait and -PassThru make its exit code reach the step
+        $app = Start-Process .\bin\release\FileCommander.exe -ArgumentList "--test-launch=$plugins" -Wait -PassThru
+        exit $app.ExitCode
+
+    - name: Archive DMG
+      if: success() && startsWith(matrix.os, 'macos')
+      uses: actions/upload-artifact@v7
+      with:
+        name: FileCommander.dmg
+        path: FileCommander.dmg
+        archive: false
+        if-no-files-found: error
+
+    - name: Archive AppImage
+      if: success() && startsWith(matrix.os, 'ubuntu')
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ env.APPIMAGE_FILE }}
+        path: ${{ env.APPIMAGE_FILE }}
+        archive: false
+        if-no-files-found: error
+
+    - name: Archive the terminal UI AppImage
+      if: success() && startsWith(matrix.os, 'ubuntu')
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ env.TERMINAL_APPIMAGE_FILE }}
+        path: ${{ env.TERMINAL_APPIMAGE_FILE }}
+        archive: false
+        if-no-files-found: error
+
+    - name: Archive Installer
+      if: success() && startsWith(matrix.os, 'windows')
+      uses: actions/upload-artifact@v7
+      with:
+        name: FileCommander.exe
+        path: installer/windows/FileCommander.exe
+        archive: false
+        if-no-files-found: error
+
+  test:
+    name: Build & run tests on ${{ matrix.os }}
+    needs: changes
+    if: needs.changes.outputs.tests_relevant == 'true' || startsWith(github.ref, 'refs/tags/')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, windows-latest]
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    # The action's default arch per runner: linux_gcc_64 / linux_gcc_arm64, clang_64
+    - name: Mac and Linux - install Qt
+      if: "!startsWith(matrix.os, 'windows')"
+      uses: jurplel/install-qt-action@v4
+      with:
+        version: '6.12.1'
+        target: desktop
+        archives: 'qtbase icu qtsvg'
+        modules: 'qt5compat qtimageformats'
+        cache: 'true'
+
+    # The trimmed kit released by VioletGiraffe/qt-for-win
+    - name: Windows - install Qt
+      if: startsWith(matrix.os, 'windows')
+      shell: pwsh
+      run: |
+        $archive = Join-Path $env:RUNNER_TEMP 'qt.7z'
+        Invoke-WebRequest 'https://github.com/VioletGiraffe/qt-for-win/releases/download/6.12.1/qt-6.12.1-msvc2022_64.7z' -OutFile $archive
+        7z x $archive "-o$env:RUNNER_TEMP\Qt" | Out-Null
+        if ($LASTEXITCODE) { throw "7z failed with exit code $LASTEXITCODE" }
+        "QT_ROOT_DIR=$env:RUNNER_TEMP\Qt" >> $env:GITHUB_ENV
+        "$env:RUNNER_TEMP\Qt\bin" >> $env:GITHUB_PATH
+
+    - name: Setup MSVC Developer Command Prompt
+      if: startsWith(matrix.os, 'windows')
+      uses: ilammy/msvc-dev-cmd@v1
+
+    - name: Linux - install build dependencies
+      if: startsWith(matrix.os, 'ubuntu')
+      run: |
+        sudo apt update -y; sudo apt install -qq gcc-14 g++-14 libglu1-mesa-dev libx11-xcb-dev '^libxcb*' '^libxkb*' libncurses-dev
+        sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-14 50
+        sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-14 50
+        g++ --version
 
     - name: Building tests - Windows
       if: startsWith(matrix.os, 'windows')
-      working-directory: ${{env.GITHUB_WORKSPACE}}
       shell: cmd
-      run: |
-        cd file-commander-core\core-tests\
-        dir
-        call "%programfiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" amd64 && "%QT_ROOT_DIR%\bin\qmake.exe" -tp vc -r
-        msbuild /t:Build /p:Configuration=Release;PlatformToolset=v143 core-tests.sln
-        cd ..\..
+      run: scripts\run_tests.bat -BuildOnly
 
     - name: Setup RAM Disk
       if: startsWith(matrix.os, 'windows')
@@ -172,94 +511,219 @@ jobs:
         drive-letter: 'R'   # Optional: Default is R
         copy-workspace: false # Optional: Default is false
 
-    - name: Make temp folder on RAM disk
+    - name: Second RAM disk and temp folders
       if: startsWith(matrix.os, 'windows')
       shell: pwsh
       run: |
-        New-Item -Path R:\Temp -ItemType Directory -Force
+        # Fail the step if imdisk does (pwsh otherwise propagates only the last command's exit code)
+        $PSNativeCommandUseErrorActionPreference = $true
+        $ErrorActionPreference = 'Stop'
+        # The action above leaves ImDisk in System32, so a second RAM disk is one command. S: has to be a
+        # volume genuinely distinct from R: - that is the whole point of the cross-volume tests.
+        imdisk -a -s 128M -m S: -p "/FS:NTFS /Q /Y"
+        # R: is created by the third-party action; format it here so its filesystem is ours to state rather than
+        # to inherit. Wipes the disk, which is only safe while the action's copy-workspace input is false.
+        # format.com, not Format-Volume: ImDisk volumes are absent from the Storage provider the cmdlets query.
+        format.com R: /FS:NTFS /Q /Y /V:RAMDISK
+        # The volumes of the exFAT and FAT32 test run
+        imdisk -a -s 256M -m T: -p "/FS:exFAT /Q /Y"
+        imdisk -a -s 256M -m U: -p "/FS:FAT32 /Q /Y"
+        # imdisk delegates -p to format.com and does not report its failure, so assert the end state on every disk:
+        # anything but NTFS on R: and S: silently drops the reparse-point coverage that needs it. DriveInfo asks the
+        # filesystem directly, for the same reason format.com is used above.
+        $expected = [ordered]@{ R = 'NTFS'; S = 'NTFS'; T = 'exFAT'; U = 'FAT32' }
+        foreach ($letter in $expected.Keys) {
+          $filesystem = [System.IO.DriveInfo]::new("${letter}:").DriveFormat
+          if ($filesystem -ne $expected[$letter]) { throw "${letter}: is $filesystem, expected $($expected[$letter])" }
+          New-Item -Path "${letter}:\Temp" -ItemType Directory -Force
+        }
         echo "TEMP=R:\\Temp" >> $env:GITHUB_ENV
         echo "TMP=R:\\Temp"  >> $env:GITHUB_ENV
         echo "TMPDIR=R:\\Temp" >> $env:GITHUB_ENV
+        echo "FILE_OPERATIONS_TEST_SECOND_VOLUME=S:\\Temp" >> $env:GITHUB_ENV
+        # The runner is elevated, so symlink creation is available; setting this turns a failure to create one
+        # into a test failure instead of a skip.
+        echo "FILE_OPERATIONS_TEST_SYMLINKS=1" >> $env:GITHUB_ENV
 
     - name: Running tests - Windows
       if: startsWith(matrix.os, 'windows')
-      shell: powershell
+      timeout-minutes: 20
+      shell: pwsh
       run: |
-        .\bin\release\x64\fso_test.exe
-        .\bin\release\x64\fso_test_high_level.exe
+        # Fail the step on the first suite that exits with a nonzero code (default pwsh behavior only propagates the last command's exit code)
+        $PSNativeCommandUseErrorActionPreference = $true
+        $ErrorActionPreference = 'Stop'
+        # Every suite but tui_test, which has its own step, minus the slow generated-data tests that the seeded runs below cover
+        .\scripts\run_tests.bat -NoBuild -Skip tui_test
         $N=20
         For ($i=1; $i -le $N; $i++) {
           Write-Output "Iteration $i/$N"
-          $randomSeed = ((get-date -Uformat %s).remove(10, 1));
-          $randomSeed = $randomSeed.substring($randomSeed.Length - 8);
-          & .\bin\release\x64\operationperformer_test.exe --std-seed $randomSeed;
+          .\scripts\run_tests.bat -NoBuild -All -Suite fileoperations_test --std-seed (Get-Random)
         }
 
-        $randomSeed = ((get-date -Uformat %s).remove(10, 1));
-        $randomSeed = $randomSeed.substring($randomSeed.Length - 8);
-        & .\bin\release\x64\filecomparator_test.exe --std-seed $randomSeed;
+        .\scripts\run_tests.bat -NoBuild -All -Suite foldercomparison_test --std-seed (Get-Random)
+
+    - name: Running terminal UI tests - Windows
+      if: startsWith(matrix.os, 'windows')
+      timeout-minutes: 15
+      shell: cmd
+      run: scripts\run_tests.bat -NoBuild -Suite tui_test
+
+    - name: Running tests on exFAT and FAT32 - Windows
+      if: startsWith(matrix.os, 'windows')
+      timeout-minutes: 20
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        # Everything runs but what these filesystems cannot do: tests that need a link skip themselves. The
+        # comparator's generated data does not fit these disks.
+        # tui_test is left out: the terminal UI reaches the filesystem only through code whose suites run here.
+        foreach ($letter in 'T', 'U') {
+          Write-Output "===== Temporary folders on ${letter}:"
+          $env:TEMP = "${letter}:\Temp"
+          $env:TMP = "${letter}:\Temp"
+          $env:TMPDIR = "${letter}:\Temp"
+          # Both volumes always run; the step fails at the end
+          .\scripts\run_tests.bat -NoBuild -Skip tui_test
+          if ($LASTEXITCODE -ne 0) { $failed = $true }
+          .\scripts\run_tests.bat -NoBuild -All -Suite fileoperations_test --std-seed (Get-Random)
+          if ($LASTEXITCODE -ne 0) { $failed = $true }
+        }
+        if ($failed) { exit 1 }
 
     - name: Building tests - Mac
       if: startsWith(matrix.os, 'macos')
+      run: ./scripts/run_tests.sh build
+
+    - name: Case-sensitive second volume for filesystem tests - Mac
+      if: startsWith(matrix.os, 'macos')
       run: |
-        cd file-commander-core/core-tests
-        $QT_ROOT_DIR/bin/qmake -r CONFIG+=release
-        make -j
-        cd ../../
-        for f in $(find bin/release/x64/ -name *.app); do $QT_ROOT_DIR/bin/macdeployqt $f; done
+        set -e
+        # TMPDIR is on the system volume, so this RAM disk is genuinely different. HFSX also gives the
+        # rename tests a case-sensitive volume without provisioning and attaching another disk.
+        disk=$(hdiutil attach -nomount ram://262144 | awk '{print $1}')  # 512-byte sectors: 128 MB
+        diskutil erasevolume HFSX fc-second "$disk"
+        echo "FILE_OPERATIONS_TEST_SECOND_VOLUME=/Volumes/fc-second" >> $GITHUB_ENV
+        echo "FILE_OPERATIONS_TEST_CASE_SENSITIVE_VOLUME=/Volumes/fc-second" >> $GITHUB_ENV
+        # Symlink creation needs no privileges here, so a failure to create one is a test failure, not a skip
+        echo "FILE_OPERATIONS_TEST_SYMLINKS=1" >> $GITHUB_ENV
 
     - name: Running tests - Mac
       if: startsWith(matrix.os, 'macos')
+      timeout-minutes: 20
       run: |
-        set -e; ./bin/release/x64/fso_test.app/Contents/MacOS/fso_test
-        set -e; ./bin/release/x64/fso_test_high_level.app/Contents/MacOS/fso_test_high_level
-        set -e; for i in `seq 1 20`; do echo "Iteration $i"; ./bin/release/x64/operationperformer_test.app/Contents/MacOS/operationperformer_test --std-seed $(date +%s); sleep 1; done
-        set -e; ./bin/release/x64/filecomparator_test.app/Contents/MacOS/filecomparator_test --std-seed $(date +%s)
+        set -e
+        # Every suite but tui_test, which has its own step, minus the slow generated-data tests that the seeded runs below cover
+        ./scripts/run_tests.sh nobuild skip tui_test
+        # A seed of the current second needs the sleep to differ between iterations
+        for i in `seq 1 20`; do echo "Iteration $i"; ./scripts/run_tests.sh nobuild all fileoperations_test --std-seed $(date +%s); sleep 1; done
+        ./scripts/run_tests.sh nobuild all foldercomparison_test --std-seed $(date +%s)
+
+    - name: Running terminal UI tests - Mac
+      if: startsWith(matrix.os, 'macos')
+      timeout-minutes: 15
+      run: ./scripts/run_tests.sh nobuild tui_test
+
+    - name: Running tests on exFAT and FAT32 - Mac
+      if: startsWith(matrix.os, 'macos')
+      timeout-minutes: 20
+      run: |
+        set -e
+        exfat=$(hdiutil attach -nomount ram://524288 | awk '{print $1}')  # 512-byte sectors: 256 MB
+        diskutil erasevolume ExFAT FCEXFAT "$exfat"
+        fat32=$(hdiutil attach -nomount ram://524288 | awk '{print $1}')
+        diskutil erasevolume "MS-DOS FAT32" FCFAT32 "$fat32"
+        # Everything runs but what these filesystems cannot do: tests that need a link skip themselves. The
+        # comparator's generated data does not fit these disks.
+        # tui_test is left out: the terminal UI reaches the filesystem only through code whose suites run here.
+        # Both volumes always run; the step fails at the end
+        failed=0
+        for volume in /Volumes/FCEXFAT /Volumes/FCFAT32; do
+          echo "===== Temporary folders on $volume"
+          TMPDIR="$volume" ./scripts/run_tests.sh nobuild skip tui_test || failed=1
+          TMPDIR="$volume" ./scripts/run_tests.sh nobuild all fileoperations_test --std-seed $(date +%s) || failed=1
+        done
+        exit $failed
 
     - name: Building tests - Linux
       if: startsWith(matrix.os, 'ubuntu')
+      run: ./scripts/run_tests.sh build
+
+    - name: Case-sensitive second volume for filesystem tests - Linux
+      if: startsWith(matrix.os, 'ubuntu')
       run: |
-        cd file-commander-core/core-tests
-        $QT_ROOT_DIR/bin/qmake -r CONFIG+=release
-        make -j
-        cd ../../
-        for f in $(find bin/release/x64/ -name *.app); do $QT_ROOT_DIR/bin/macdeployqt $f; done
-        ./linuxdeployqt-7-x86_64.AppImage ./bin/release/x64/fso_test -unsupported-allow-new-glibc -bundle-non-qt-libs -extra-plugins=platforms/
-        ./linuxdeployqt-7-x86_64.AppImage ./bin/release/x64/fso_test_high_level -unsupported-allow-new-glibc -bundle-non-qt-libs -extra-plugins=platforms/
-        ./linuxdeployqt-7-x86_64.AppImage ./bin/release/x64/operationperformer_test -unsupported-allow-new-glibc -bundle-non-qt-libs -extra-plugins=platforms/
-        ./linuxdeployqt-7-x86_64.AppImage ./bin/release/x64/filecomparator_test -unsupported-allow-new-glibc -bundle-non-qt-libs -extra-plugins=platforms/
+        set -e
+        # /tmp shares the root filesystem here, so a separate tmpfs mount is what makes a rename into the
+        # destination genuinely report EXDEV. tmpfs is case-sensitive, so it serves the rename tests too.
+        sudo mkdir -p /mnt/fc-second
+        sudo mount -t tmpfs -o size=128M tmpfs /mnt/fc-second
+        sudo chown "$(id -u):$(id -g)" /mnt/fc-second
+        echo "FILE_OPERATIONS_TEST_SECOND_VOLUME=/mnt/fc-second" >> $GITHUB_ENV
+        echo "FILE_OPERATIONS_TEST_CASE_SENSITIVE_VOLUME=/mnt/fc-second" >> $GITHUB_ENV
+        # Symlink creation needs no privileges here, so a failure to create one is a test failure, not a skip
+        echo "FILE_OPERATIONS_TEST_SYMLINKS=1" >> $GITHUB_ENV
 
     - name: Running tests - Linux
       if: startsWith(matrix.os, 'ubuntu')
+      timeout-minutes: 20
       run: |
-        set -e; ./bin/release/x64/fso_test
-        set -e; ./bin/release/x64/fso_test_high_level
-        set -e; for i in `seq 1 20`; do echo "Iteration $i"; ./bin/release/x64/operationperformer_test --std-seed $(date +%s); sleep 1; done
-        set -e; ./bin/release/x64/filecomparator_test --std-seed $(date +%s)
+        set -e
+        # Every suite but tui_test, which has its own step, minus the slow generated-data tests that the seeded runs below cover.
+        # The script selects the offscreen platform for the widget tests: this runner has no display server.
+        ./scripts/run_tests.sh nobuild skip tui_test
+        # A seed of the current second needs the sleep to differ between iterations
+        for i in `seq 1 20`; do echo "Iteration $i"; ./scripts/run_tests.sh nobuild all fileoperations_test --std-seed $(date +%s); sleep 1; done
+        ./scripts/run_tests.sh nobuild all foldercomparison_test --std-seed $(date +%s)
 
-    - name: Archive DMG
-      if: success() && startsWith(matrix.os, 'macos')
-      uses: actions/upload-artifact@v4
-      with:
-        name: FileCommander.dmg
-        path: FileCommander.dmg
+    - name: Running terminal UI tests - Linux
+      if: startsWith(matrix.os, 'ubuntu')
+      timeout-minutes: 15
+      run: ./scripts/run_tests.sh nobuild tui_test
 
-    - name: Archive AppImage
-      if: success() && startsWith(matrix.os, 'ubuntu')
-      uses: actions/upload-artifact@v4
-      with:
-        name: FileCommander.AppImage
-        path: FileCommander.AppImage
-
-    - name: Archive Installer
-      if: success() && startsWith(matrix.os, 'windows')
-      uses: actions/upload-artifact@v4
-      with:
-        name: FileCommander.exe
-        path: installer/windows/FileCommander.exe
+    - name: Running tests on exFAT and FAT32 - Linux
+      if: startsWith(matrix.os, 'ubuntu')
+      timeout-minutes: 20
+      run: |
+        set -e
+        sudo apt-get update
+        # uid and gid: these filesystems store no owner, and the tests run unprivileged.
+        mount_options="loop,uid=$(id -u),gid=$(id -g)"
+        volumes=
+        # The runner's kernel image ships without the exfat driver; it is in the extra modules package.
+        # A new runner kernel can precede its extra modules package in the archive: exFAT is skipped until it lands.
+        extra_modules="linux-modules-extra-$(uname -r)"
+        if apt-cache show "$extra_modules" > /dev/null 2>&1; then
+          sudo apt-get install -y --no-install-recommends exfatprogs "$extra_modules"
+          sudo modprobe exfat
+          truncate -s 256M "$RUNNER_TEMP/exfat.img"
+          mkfs.exfat "$RUNNER_TEMP/exfat.img"
+          sudo mkdir -p /mnt/fc-exfat
+          # The type is explicit so that a kernel without the driver fails here, not through a FUSE fallback.
+          sudo mount -t exfat -o "$mount_options" "$RUNNER_TEMP/exfat.img" /mnt/fc-exfat
+          volumes=/mnt/fc-exfat
+        else
+          echo "::warning title=exFAT tests skipped::$extra_modules is not in the package archive"
+        fi
+        sudo apt-get install -y --no-install-recommends dosfstools
+        truncate -s 256M "$RUNNER_TEMP/fat32.img"
+        mkfs.vfat -F 32 "$RUNNER_TEMP/fat32.img"
+        sudo mkdir -p /mnt/fc-fat32
+        sudo mount -t vfat -o "$mount_options" "$RUNNER_TEMP/fat32.img" /mnt/fc-fat32
+        volumes="$volumes /mnt/fc-fat32"
+        # Everything runs but what these filesystems cannot do: tests that need a link skip themselves. The
+        # comparator's generated data does not fit these disks.
+        # tui_test is left out: the terminal UI reaches the filesystem only through code whose suites run here.
+        # Every volume runs; the step fails at the end
+        failed=0
+        for volume in $volumes; do
+          echo "===== Temporary folders on $volume"
+          TMPDIR="$volume" ./scripts/run_tests.sh nobuild skip tui_test || failed=1
+          TMPDIR="$volume" ./scripts/run_tests.sh nobuild all fileoperations_test --std-seed $(date +%s) || failed=1
+        done
+        exit $failed
 
   create-release:
-    needs: build
+    needs: [build, test]
     if: success() && startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: write
@@ -268,25 +732,40 @@ jobs:
     runs-on: windows-latest
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
       with:
         fetch-depth: 0 # required to access full history and tags
         fetch-tags: true
 
     - name: Download EXE
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: FileCommander.exe
         path: .
     - name: Download DMG
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: FileCommander.dmg
         path: .
     - name: Download AppImage
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         name: FileCommander.AppImage
+        path: .
+    - name: Download ARM64 AppImage
+      uses: actions/download-artifact@v8
+      with:
+        name: FileCommander.arm64.AppImage
+        path: .
+    - name: Download terminal UI AppImage
+      uses: actions/download-artifact@v8
+      with:
+        name: fcterm.AppImage
+        path: .
+    - name: Download ARM64 terminal UI AppImage
+      uses: actions/download-artifact@v8
+      with:
+        name: fcterm.arm64.AppImage
         path: .
 
     - name: Generate changelog (commits between previous tag and this tag)
@@ -343,7 +822,10 @@ jobs:
           FileCommander.exe
           FileCommander.dmg
           FileCommander.AppImage
+          FileCommander.arm64.AppImage
+          fcterm.AppImage
+          fcterm.arm64.AppImage
         token: ${{ secrets.GITHUB_TOKEN }}
         tag_name: ${{ github.ref }}
         name: ${{ github.ref_name }}
-        body: ${{ steps.changelog.outputs.body }}}
+        body: ${{ steps.changelog.outputs.body }}

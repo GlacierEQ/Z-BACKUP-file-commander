@@ -1,78 +1,117 @@
 #include "cfilessearchwindow.h"
-#include "cfilesystemobject.h"
-#include "ccontroller.h"
-#include "../cmainwindow.h"
-#include "settings/csettings.h"
-#include "filesystemhelperfunctions.h"
-#include "iconprovider/ciconprovider.h"
 
+#include "cmainwindow.h"
+#include "panel/columns.h"
+#include "panel/filelistwidget/model/cfilelistmodel.h"
+
+#include "ccontroller.h"
+#include "cfilesystemobject.h"
+#include "filelist/filetimetext.h"
+#include "filesearchengine/filesearchquery.h"
+#include "filesystemhelperfunctions.h"
+#include "settings.h"
+
+
+// Submodule includes
+#include "assert/advanced_assert.h"
+#include "hash/hash_functors.hpp"
 #include "qtcore_helpers/qstring_helpers.hpp"
-#include "widgets/cpersistentwindow.h"
+#include "widgets/cpersistenceenabler.h"
+
 
 DISABLE_COMPILER_WARNINGS
 #include "ui_cfilessearchwindow.h"
 
+#include <3rdparty/ankerl/unordered_dense.h>
+
+#include <QAction>
+#include <QApplication>
 #include <QClipboard>
+#include <QEvent>
 #include <QFileDialog>
+#include <QHeaderView>
+#include <QKeySequence>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
+#include <QScrollBar>
+#include <QSettings>
+#include <QShowEvent>
+#include <QStringList>
+#include <QTimer>
+#include <QTreeView>
 RESTORE_COMPILER_WARNINGS
 
-#define SETTINGS_NAME_TO_FIND            QSL("FileSearchDialog/Ui/NameToFind")
-#define SETTINGS_NAME_CASE_SENSITIVE     QSL("FileSearchDialog/Ui/CaseSensitiveName")
-#define SETTINGS_NAME_PARTIAL_MATCH      QSL("FileSearchDialog/Ui/NamePartialMatch")
-#define SETTINGS_CONTENTS_TO_FIND        QSL("FileSearchDialog/Ui/ContentsToFind")
-#define SETTINGS_CONTENTS_CASE_SENSITIVE QSL("FileSearchDialog/Ui/CaseSensitiveContents")
-#define SETTINGS_CONTENTS_IS_REGEX       QSL("FileSearchDialog/Ui/ContentsIsRegex")
-#define SETTINGS_ROOT_FOLDER             QSL("FileSearchDialog/Ui/RootFolder")
+#include <chrono>
+#include <stdint.h>
+#include <utility>
 
-CFilesSearchWindow::CFilesSearchWindow(const std::vector<QString>& targets, QWidget* parent) :
+// Often enough to look immediate, rarely enough to keep cheap a sorted list's merge of each batch, a pass over all its rows
+static constexpr std::chrono::milliseconds resultsDisplayInterval{ 100 };
+
+CFilesSearchWindow::CFilesSearchWindow(const QString& initialSearchInText, CIconProvider& iconProvider, QWidget* parent) :
 	QMainWindow(parent),
+	_iconProvider(iconProvider),
 	ui(new Ui::CFilesSearchWindow)
 {
 	ui->setupUi(this);
 
 	setAttribute(Qt::WA_DeleteOnClose, true);
 
-	installEventFilter(new CPersistenceEnabler(QSL("UI/FileSearchWindow"), this));
+	enablePersistence(this, QSL("UI/FileSearchWindow"));
+
+	_results = new CFileListModel(&_iconProvider, { .dateLength = FileTimeTextLength::Long }, this, SortedFileList::InitialOrder::Arrival);
+	showFileListInTreeView(*_results, *ui->resultsList, -1, Qt::AscendingOrder);
+	_iconProvider.addIconsChangedListener(this);
+
+	_resultsTimer = new QTimer(this);
+	_resultsTimer->setInterval(resultsDisplayInterval);
+	connect(_resultsTimer, &QTimer::timeout, this, &CFilesSearchWindow::displayPendingResults);
 
 	connect(ui->btnSearch, &QPushButton::clicked, this, &CFilesSearchWindow::search);
 
-	ui->nameToFind->setHistoryMode(true);
-	ui->fileContentsToFind->setHistoryMode(true);
-	ui->searchRoot->setHistoryMode(true);
+	// Before the histories load: a combo box drops the items past its maximum
+	for (CHistoryComboBox* field : { ui->nameToFind, ui->fileContentsToFind, ui->searchRoot })
+		field->setMaxCount(FIELD_HISTORY_MAX_ENTRIES);
+	ui->nameToFind->setSettingsKeyForHistoryPersistence(KEY_FILE_SEARCH_NAME_HISTORY);
+	ui->fileContentsToFind->setSettingsKeyForHistoryPersistence(KEY_FILE_SEARCH_CONTENTS_HISTORY);
+	ui->fileContentsToFind->lineEdit()->clear(); // A prefilled pattern would silently restrict the search to files containing it
+	ui->searchRoot->setSettingsKeyForHistoryPersistence(KEY_FILE_SEARCH_ROOT_HISTORY);
 
-	ui->nameToFind->enableAutoSave(SETTINGS_NAME_TO_FIND);
-	ui->fileContentsToFind->enableAutoSave(SETTINGS_CONTENTS_TO_FIND);
-	ui->fileContentsToFind->setSaveCurrentText(true);
-	ui->searchRoot->enableAutoSave(SETTINGS_ROOT_FOLDER);
+	ui->searchRoot->setCurrentText(initialSearchInText);
 
-	QString pathsToSearchIn;
-	for (size_t i = 0; i < targets.size(); ++i)
-	{
-		pathsToSearchIn.append(targets[i]);
-		if (i < targets.size() - 1)
-			pathsToSearchIn.append(QSL("; "));
-	}
-	ui->searchRoot->setCurrentText(toNativeSeparators(pathsToSearchIn));
-
-	CSettings s;
-	ui->cbNameCaseSensitive->setChecked(s.value(SETTINGS_NAME_CASE_SENSITIVE, false).toBool());
-	ui->cbNamePartialMatch->setChecked(s.value(SETTINGS_NAME_PARTIAL_MATCH, true).toBool());
-	ui->cbContentsCaseSensitive->setChecked(s.value(SETTINGS_CONTENTS_CASE_SENSITIVE, false).toBool());
-	ui->cbRegexFileContents->setChecked(s.value(SETTINGS_CONTENTS_IS_REGEX, false).toBool());
+	QSettings s;
+	ui->cbNameCaseSensitive->setChecked(s.value(KEY_FILE_SEARCH_NAME_CASE_SENSITIVE, false).toBool());
+	ui->cbNamePartialMatch->setChecked(s.value(KEY_FILE_SEARCH_NAME_PARTIAL_MATCH, FILE_SEARCH_NAME_PARTIAL_MATCH_DEFAULT).toBool());
+	ui->cbContentsCaseSensitive->setChecked(s.value(KEY_FILE_SEARCH_CONTENTS_CASE_SENSITIVE, false).toBool());
+	ui->cbContentsWholeWords->setChecked(s.value(KEY_FILE_SEARCH_CONTENTS_WHOLE_WORDS, false).toBool());
+	ui->cbRegexFileContents->setChecked(s.value(KEY_FILE_SEARCH_CONTENTS_IS_REGEX, false).toBool());
+	ui->excludedFolders->setText(s.value(KEY_FILE_SEARCH_EXCLUDED_FOLDERS).toString());
+	// The item type starts at "Any type" each time: a type left selected would silently restrict the search
 
 	connect(ui->nameToFind, &CHistoryComboBox::itemActivated, ui->btnSearch, &QPushButton::click);
 	connect(ui->fileContentsToFind, &CHistoryComboBox::itemActivated, ui->btnSearch, &QPushButton::click);
+	connect(ui->searchRoot, &CHistoryComboBox::itemActivated, ui->btnSearch, &QPushButton::click);
+	connect(ui->excludedFolders, &QLineEdit::returnPressed, ui->btnSearch, &QPushButton::click);
 
 	connect(ui->btnSaveResults, &QPushButton::clicked, this, &CFilesSearchWindow::saveResults);
 	connect(ui->btnLoadResults, &QPushButton::clicked, this, &CFilesSearchWindow::loadResults);
+	connect(ui->btnSendToPanel, &QPushButton::clicked, this, &CFilesSearchWindow::sendResultsToPanel);
 
-	connect(ui->resultsList, &QListWidget::itemActivated, [](QListWidgetItem* item) {
-		CController::get().activePanel().goToItem(CFileSystemObject(item->data(Qt::UserRole).toString()));
-		CMainWindow::get()->activateWindow();
+	connect(ui->resultsList, &QAbstractItemView::activated, this, [this](const QModelIndex& index) {
+		CController& controller = CController::get();
+		controller.goToItem(controller.activePanelPosition(), CFileSystemObject{ _results->rowAt(index).fullAbsolutePath() });
+
+		auto* mainWindow = CMainWindow::get();
+		assert_and_return_r(mainWindow, );
+		mainWindow->activateWindow();
 	});
-	connect(ui->resultsList, &QListWidget::customContextMenuRequested, this, &CFilesSearchWindow::showContextMenu);
+	connect(ui->resultsList, &QWidget::customContextMenuRequested, this, &CFilesSearchWindow::showContextMenu);
+
+	_copyPathAction = new QAction(tr("Copy path to clipboard"), this);
+	_copyPathAction->setShortcut(QKeySequence{ QSL("Ctrl+Shift+X") }); // The main window's key for copying paths
+	connect(_copyPathAction, &QAction::triggered, this, &CFilesSearchWindow::copyCurrentResultPath);
+	addAction(_copyPathAction);
 
 	QMetaObject::invokeMethod(this, [this](){
 		ui->nameToFind->setFocus();
@@ -82,137 +121,174 @@ CFilesSearchWindow::CFilesSearchWindow(const std::vector<QString>& targets, QWid
 
 CFilesSearchWindow::~CFilesSearchWindow()
 {
+	// The search threads report into _pendingResults, so they must be gone before it is
 	_engine.stopSearching();
+	_engine.waitForSearchToFinish();
+	_iconProvider.removeIconsChangedListener(this);
 
-	CSettings s;
-	s.setValue(SETTINGS_NAME_CASE_SENSITIVE, ui->cbNameCaseSensitive->isChecked());
-	s.setValue(SETTINGS_NAME_PARTIAL_MATCH, ui->cbNamePartialMatch->isChecked());
-	s.setValue(SETTINGS_CONTENTS_CASE_SENSITIVE, ui->cbContentsCaseSensitive->isChecked());
-	s.setValue(SETTINGS_CONTENTS_IS_REGEX, ui->cbRegexFileContents->isChecked());
+	QSettings s;
+	s.setValue(KEY_FILE_SEARCH_NAME_CASE_SENSITIVE, ui->cbNameCaseSensitive->isChecked());
+	s.setValue(KEY_FILE_SEARCH_NAME_PARTIAL_MATCH, ui->cbNamePartialMatch->isChecked());
+	s.setValue(KEY_FILE_SEARCH_CONTENTS_CASE_SENSITIVE, ui->cbContentsCaseSensitive->isChecked());
+	s.setValue(KEY_FILE_SEARCH_CONTENTS_WHOLE_WORDS, ui->cbContentsWholeWords->isChecked());
+	s.setValue(KEY_FILE_SEARCH_CONTENTS_IS_REGEX, ui->cbRegexFileContents->isChecked());
+	s.setValue(KEY_FILE_SEARCH_EXCLUDED_FOLDERS, ui->excludedFolders->text());
 
 	delete ui;
 }
 
-void CFilesSearchWindow::itemScanned(const QString& currentItem)
+void CFilesSearchWindow::displayPendingResults()
 {
-	QMetaObject::invokeMethod(this, [=, this] {
-			ui->progressLabel->setText(currentItem);
-		},
-		Qt::QueuedConnection
-	);
+	CFileSearchResultsBuffer::Batch batch = _pendingResults.take(SIZE_MAX);
+
+	if (!batch.lastScannedItem.isEmpty())
+		setProgressText(batch.lastScannedItem, Qt::ElideMiddle);
+
+	_results->markReachedThroughLink(batch.hashesReachedThroughLink);
+
+	// A current row on screen stops the scrolling: the rows must not move under a double click
+	const QScrollBar* scrollBar = ui->resultsList->verticalScrollBar();
+	const bool followNewestRows = _results->sortColumn() < 0 && scrollBar->value() == scrollBar->maximum() && !currentResultIsOnScreen();
+	_results->addRows(std::move(batch.matches));
+	if (followNewestRows)
+		ui->resultsList->scrollToBottom();
+
+	if (batch.completion)
+		showSearchCompletion(*batch.completion);
 }
 
-void CFilesSearchWindow::matchFound(const QString& path)
+bool CFilesSearchWindow::currentResultIsOnScreen() const
 {
-	QMetaObject::invokeMethod(this, [=, this] {
-			_matches.push_back(path);
-			addResultToUi(path);
-		},
-		Qt::QueuedConnection
-	);
+	const QTreeView* list = ui->resultsList;
+	const int currentRow = list->currentIndex().row();
+	const QModelIndex top = list->indexAt({ 0, 0 }), bottom = list->indexAt({ 0, list->viewport()->height() - 1 });
+	return currentRow >= 0 && currentRow >= top.row() && (!bottom.isValid() || currentRow <= bottom.row());
 }
 
-void CFilesSearchWindow::searchFinished(CFileSearchEngine::SearchStatus status, uint64_t itemsScanned, uint64_t msElapsed)
+bool CFilesSearchWindow::eventFilter(QObject* watched, QEvent* event)
 {
-	QMetaObject::invokeMethod(this, [=, this]{
-			ui->btnSearch->setText(tr("Start"));
-			QString message = (status == CFileSearchEngine::SearchCancelled ? tr("Search aborted") : tr("Search completed"));
-			if (!_matches.empty())
-				message = message % ", " % tr("%1 items found").arg(_matches.size());
+	switch (event->type())
+	{
+	case QEvent::KeyPress:
+	case QEvent::InputMethod:
+	case QEvent::MouseButtonPress:
+	case QEvent::Wheel:
+		if (const auto* widget = qobject_cast<const QWidget*>(watched); widget && widget->window() == this)
+			_userActedDuringSearch = true;
+		break;
+	default:
+		break;
+	}
 
-			message = message % ": " % tr("%1 items scanned in %2 sec").arg(itemsScanned).arg((double)msElapsed * 1e-3, 0, 'f', 1);
+	return QMainWindow::eventFilter(watched, event);
+}
 
-			if (msElapsed > 0)
-			{
-				const uint64_t itemsPerSecond = itemsScanned * 1000ULL / msElapsed;
-				message = message % ", " % tr("search speed: %1 items/sec").arg(itemsPerSecond);
-			}
+void CFilesSearchWindow::showEvent(QShowEvent* event)
+{
+	QMainWindow::showEvent(event);
 
-			ui->progressLabel->setText(message);
+	// Spontaneous: the window is coming back from being minimized, and keeps its sorting
+	if (event->spontaneous())
+		return;
 
-			ui->resultsList->setFocus();
-			if (ui->resultsList->count() > 0)
-				ui->resultsList->item(0)->setSelected(true);
-		},
-		Qt::QueuedConnection
-	);
+	// CPersistenceEnabler's filter restored the header before this: its state holds a sort indicator and the clearable flag.
+	// A sorting lasts only as long as its window.
+	QHeaderView* header = ui->resultsList->header();
+	header->setSortIndicatorClearable(true);
+	header->setSortIndicator(-1, Qt::AscendingOrder);
+}
+
+void CFilesSearchWindow::showSearchCompletion(const CFileSearchResultsBuffer::Completion& completion)
+{
+	_searchActive = false;
+	qApp->removeEventFilter(this);
+	ui->btnLoadResults->setEnabled(true);
+	_resultsTimer->stop();
+	ui->btnSearch->setText(tr("Start"));
+
+	QString message = fileSearchCompletionText(completion, (uint64_t)_results->rowCount());
+	if (completion.msElapsed > 0)
+	{
+		const uint64_t itemsPerSecond = completion.itemsScanned * 1000ULL / completion.msElapsed;
+		message = message % ", " % tr("search speed: %1 items/sec").arg(itemsPerSecond);
+	}
+
+	setProgressText(message, Qt::ElideRight);
+
+	if (_userActedDuringSearch || _results->rowCount() == 0)
+		return;
+
+	ui->resultsList->setFocus();
+	// The row already on screen: the newest one in arrival order, or the first one of a sorted list
+	const int rowOnScreen = _results->sortColumn() < 0 ? _results->rowCount() - 1 : 0;
+	ui->resultsList->setCurrentIndex(_results->index(rowOnScreen, NameColumn));
+}
+
+// This label alternates between scanned paths and status sentences, which want different ends of the text kept
+void CFilesSearchWindow::setProgressText(const QString& text, const Qt::TextElideMode elideMode)
+{
+	ui->progressLabel->setElideMode(elideMode);
+	ui->progressLabel->setText(text);
 }
 
 void CFilesSearchWindow::search()
 {
-	if (_engine.searchInProgress())
+	if (_searchActive)
 	{
 		_engine.stopSearching();
 		return;
 	}
 
-	_matches.clear();
-
 	const QString filtersString = ui->nameToFind->currentText();
 	const QString withText = ui->fileContentsToFind->currentText();
 
-	QStringList filters = filtersString.split(';', Qt::SkipEmptyParts);
+	const FileSearchQuery query{
+		.roots = rootsFromSearchInField(ui->searchRoot->currentText(), CController::get().activePanel().currentDirPathPosix()),
+		.excludedFolders = excludedFolderFiltersFromSearchField(ui->excludedFolders->text()),
+		.nameFilters = nameFiltersFromSearchField(filtersString, ui->cbNamePartialMatch->isChecked()),
+		.nameCaseSensitive = ui->cbNameCaseSensitive->isChecked(),
+		.itemType = static_cast<FileSearchQuery::ItemType>(ui->itemType->currentIndex()), // The .ui lists the types in ItemType's order
+		.contents = withText,
+		.contentsCaseSensitive = ui->cbContentsCaseSensitive->isChecked(),
+		.contentsWholeWords = ui->cbContentsWholeWords->isChecked(),
+		.contentsIsRegex = ui->cbRegexFileContents->isChecked()
+	};
 
-	if (ui->cbNamePartialMatch->isChecked())
+	if (_engine.search(query, &_pendingResults))
 	{
-		for (QString& what : filters)
-		{
-			if (!what.startsWith('*'))
-				what.prepend('*');
-			if (!what.endsWith('*'))
-				what.append('*');
-		}
-	}
+		_searchActive = true;
+		_userActedDuringSearch = false;
+		// addRows() requires rows not listed yet, and the search may still report a loaded path
+		ui->btnLoadResults->setEnabled(false);
+		// Queued: a line edit ignores the Enter that started the search, so that key is still on its way through the parent widgets
+		QMetaObject::invokeMethod(this, [this] {
+			if (_searchActive)
+				qApp->installEventFilter(this);
+		}, Qt::QueuedConnection);
+		ui->nameToFind->addToHistory(ui->nameToFind->currentText());
+		ui->fileContentsToFind->addToHistory(ui->fileContentsToFind->currentText());
+		if (searchInFieldTextBelongsInHistory(ui->searchRoot->currentText()))
+			ui->searchRoot->addToHistory(ui->searchRoot->currentText());
 
-	if (_engine.search(
-		filters,
-		ui->cbNameCaseSensitive->isChecked(),
-		ui->searchRoot->currentText().split(QSL("; ")),
-		withText,
-		ui->cbContentsCaseSensitive->isChecked(),
-		ui->cbContentsWholeWords->isChecked(),
-		ui->cbRegexFileContents->isChecked(),
-		this /* listener */)
-	)
-	{
 		ui->btnSearch->setText(tr("Stop"));
-		ui->resultsList->clear();
+		_results->setRows({}, deepestFolderHolding(query.roots));
+		_resultsTimer->start();
 
 		QString title = filtersString;
 		if (!withText.isEmpty())
-			title += '/' + withText;
+		{
+			if (!title.isEmpty()) // The name field may be left empty to search by contents alone
+				title += '/';
+			title += withText;
+		}
 		title += ' ' + tr("search results");
 		setWindowTitle(title);
 	}
 }
 
-void CFilesSearchWindow::addResultToUi(const QString& path)
-{
-	ui->resultsList->setUpdatesEnabled(false);
-
-	const CFileSystemObject object{ path };
-	const bool isDir = object.isDir();
-
-	QString name = toNativeSeparators(path);
-	if (isDir)
-	{
-		if (name.endsWith(nativeSeparator()))
-			name.chop(1);
-		name.prepend('[').append(']');
-	}
-
-	auto* item = new QListWidgetItem;
-	item->setText(name);
-	item->setIcon(CIconProvider::iconForFilesystemObject(object, true));
-	item->setData(Qt::UserRole, path);
-	ui->resultsList->addItem(item);
-
-	ui->resultsList->setUpdatesEnabled(true);
-}
-
 void CFilesSearchWindow::saveResults()
 {
-	if (_matches.empty())
+	if (_results->rowCount() == 0)
 		return;
 
 	const QString path = QFileDialog::getSaveFileName(this, {}, ui->searchRoot->currentText().split(';').front(), QSL("*.searchresult"));
@@ -226,9 +302,9 @@ void CFilesSearchWindow::saveResults()
 		return;
 	}
 
-	for (const auto& match : _matches)
+	for (const QString& resultPath : resultPaths())
 	{
-		file.write(match.toUtf8());
+		file.write(resultPath.toUtf8());
 		file.write("\n", 1);
 	}
 }
@@ -249,22 +325,75 @@ void CFilesSearchWindow::loadResults()
 	QTextStream stream{ &file };
 	stream.setEncoding(QStringConverter::Utf8);
 
+	// The saved file is a plain list of paths, with no record of how each was reached.
+	// A path listed already is skipped: the list holds each item once.
+	ankerl::unordered_dense::set<qulonglong, identity_hash> loadedHashes;
+	std::vector<CFileSystemObject> rows;
 	QString line;
 	while (stream.readLineInto(&line))
 	{
-		_matches.push_back(line);
-		addResultToUi(line);
+		CFileSystemObject row{ line };
+		if (!_results->indexByHash(row.hash()).isValid() && loadedHashes.insert(row.hash()).second)
+			rows.push_back(std::move(row));
 	}
+	_results->addRows(std::move(rows));
+}
+
+void CFilesSearchWindow::sendResultsToPanel()
+{
+	if (_searchActive)
+	{
+		_engine.stopSearching();
+		_engine.waitForSearchToFinish();
+		// Shows everything the search reported: its completion clears _searchActive
+		while (_searchActive)
+			displayPendingResults();
+	}
+
+	if (_results->rowCount() == 0)
+		return;
+
+	CController& controller = CController::get();
+	controller.showSearchResults(controller.activePanelPosition(), resultPaths());
+
+	auto* mainWindow = CMainWindow::get();
+	assert_and_return_r(mainWindow, );
+	mainWindow->activateWindow();
+}
+
+QStringList CFilesSearchWindow::resultPaths() const
+{
+	QStringList paths;
+	paths.reserve(_results->rowCount());
+	for (int row = 0, numRows = _results->rowCount(); row < numRows; ++row)
+		paths.push_back(_results->rowAt(row).fullAbsolutePath());
+	return paths;
 }
 
 void CFilesSearchWindow::showContextMenu(const QPoint& pos)
 {
-	QListWidgetItem *clickedItem = ui->resultsList->itemAt(pos);
+	const QModelIndex clickedIndex = ui->resultsList->indexAt(pos);
+	if (!clickedIndex.isValid())
+		return;
 
+	ui->resultsList->setCurrentIndex(clickedIndex); // The item the menu's action copies
 	QMenu menu(this);
-	const QAction *copyAction = menu.addAction("Copy path to clipboard");
-	const QAction *selectedAction = menu.exec(ui->resultsList->mapToGlobal(pos));
+	menu.addAction(_copyPathAction);
+	menu.exec(ui->resultsList->viewport()->mapToGlobal(pos));
+}
 
-	if (selectedAction == copyAction)
-		QApplication::clipboard()->setText(escapedPath(toNativeSeparators(clickedItem->data(Qt::UserRole).toString())));
+void CFilesSearchWindow::copyCurrentResultPath() const
+{
+	if (const QModelIndex current = ui->resultsList->currentIndex(); current.isValid())
+		QApplication::clipboard()->setText(shellQuotedPath(toNativeSeparators(_results->rowAt(current).fullAbsolutePath())));
+}
+
+void CFilesSearchWindow::onIconsChanged(const std::vector<qulonglong>& objectHashes)
+{
+	_results->onIconsChanged(objectHashes);
+}
+
+void CFilesSearchWindow::onAllIconsChanged()
+{
+	_results->onAllIconsChanged();
 }

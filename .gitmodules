@@ -20,3 +20,12 @@
 [submodule "thin_io"]
 	path = thin_io
 	url = https://github.com/VioletGiraffe/thin_io
+[submodule "code-editor"]
+	path = code-editor
+	url = https://github.com/VioletGiraffe/code-editor
+[submodule "file-operations"]
+	path = file-operations
+	url = https://github.com/VioletGiraffe/file-operations
+[submodule "tvision"]
+	path = tvision
+	url = https://github.com/magiblot/tvision.git

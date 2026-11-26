@@ -1,0 +1,87 @@
+# Accepted behaviors
+
+Edge behaviors and gaps that were reviewed and accepted. Reviews do not report them again unless a code change
+invalidates the reason given.
+
+## Filesystem watchers
+
+- A filesystem driver or file server that accepts a change watch but never delivers notifications leaves its folders
+  without automatic refresh: no API reveals it, and the defect is the driver's or the server's. Handling is added only
+  for one met in practice.
+  - Windows network shares are therefore not polled: their servers report every client's changes, and polling would
+    list the folder over the network every 2 s.
+- On macOS a new watch can report a change made shortly before it started, refreshing the panel once more: FSEvents
+  delivers such a change after the stream starts, and no API waits for it. Panel tests wait for their trees' changes to
+  be reported before a panel watches anything (`waitUntilChangesAreReported()` in `paneltesthelpers.h`).
+- A folder renamed away and replaced under its name keeps the watch on the old folder when the watch cannot follow the
+  folder's own name (Windows: an unreadable parent; Linux: an unreadable ancestor moved). Coverage is partial there, so
+  the poller follows the path: the panel stays correct, with polling latency, until it leaves the folder.
+- Navigating to a polled folder lists it twice, for the poller's baseline (`captureBaselineState()`) and for the
+  panel: sharing one listing needs a new thin_io API and a second way to set the baseline, and a polled folder is
+  listed every 2 s anyway.
+- A tab keeps its parked `CDirectorySnapshotPoller` thread from its first poll until the tab closes: only folders
+  without dependable notifications are polled, so few tabs ever start one.
+- A folder link's target that moves while a flattened view follows the link goes unnoticed on Windows, and on Linux
+  when it moves with one of its ancestors: the view keeps showing the moved folder's changes under the dangling link
+  until it is listed again. Noticing it would take a watch on each target's parent on Windows and on its ancestors on
+  Linux. macOS reports it.
+- On a case-insensitive Linux volume (FAT, exFAT, a casefold folder), a rename that changes only a name's case leaves
+  the old spelling next to the new one in a flattened view until the view is listed again: Linux has no call that reads a name's stored
+  spelling (see `get_directory_entry`), and listing the parent folder instead would list a FAT folder for every object
+  built from a path.
+
+## Content search
+
+- A regex match longer than the 4 KiB margin around each scan window is not found where it crosses the window's edge
+  (`fileContentsMatches`): a regex match has no bounded length, and a query that long is not a real use. One subject per
+  file and PCRE2 partial matching were considered and declined.
+
+## Tabs
+
+- Closing a tab does not cancel its tasks cooperatively: not worth the complexity at this app's scale.
+- Every UI tab creates its models up front (`CPanelWidget::PanelTab`); creating them on first display was declined.
+- A tab remembers the cursor position in every folder it visits until it closes (`CPanel::_currentItemHashForFolder`):
+  one path and hash per folder, and a tab rarely visits thousands of distinct folders.
+- Only the active tab's history is saved, under one key per side, and the back/forward position is not saved: per-tab
+  history persistence is not planned.
+- After a tab switch, a plugin subscribed to panel contents keeps the previous tab's contents until the new tab's
+  listing completes: no plugin subscribes, and publishing on the switch must happen outside `_pluginAccessMutex`.
+
+## Panel background work
+
+- A superseded listing, a flattened recursive scan included, runs to completion: with 4 listing threads, it delays
+  other listings only when 4 of them run at once.
+- A folder size calculation runs to completion after its panel leaves the folder: it runs in the statistics pool, so
+  it cannot delay a listing.
+- A size calculation that finishes after a newer one for the same folder, or after the panel left the folder and came
+  back, publishes its older size: a calculated size is a snapshot anyway, and recalculating corrects it.
+
+## Favorites
+
+- On Linux, favorites under the home folder and elsewhere on its disk get two availability-check threads on that disk
+  (`CFolderAvailabilityChecker`): the volume list shows the home folder as a volume of its own. Grouping the checks by
+  device was not judged worth it.
+
+## Windows shell integration
+
+- A Cut does not outlive the app: the clipboard is flushed only for a Copy, because a flushed Cut makes a second paste
+  fail.
+- Search views, and flattened views their watch does not keep current, refresh after a context menu verb ran; a verb
+  whose handler finishes asynchronously can complete after that refresh, and its changes show at the next one.
+
+## Locking
+
+- `CPanel::setPath` holds the panel mutex while arming the watcher, a blocking call: see [threading.md](threading.md).
+- Path-change listeners run under the panel mutex: see `CurrentPathChangedListener`.
+- `CVolumeEnumerator` notifies its observers while holding `_mutexForDrives`: see the member's comment.
+
+## Tests
+
+- `CLightningFastViewerWidget` (text viewer plugin) has no test target: its column, wrap and search arithmetic is
+  verified by inspection.
+- `CVolumeEnumerator`'s notification tags, which keep an insignificant change from replacing a pending significant one,
+  have no test: a test needs a hook into its private notification path, which real device enumeration drives, to
+  cover a two-value enum.
+- `CFileSystemWatcher` has no test for a failing native watch, or for a folder switching from notifications to
+  polling: either needs a hook that injects thin_io failures or forces the watcher's private fallback.
+  `CDirectorySnapshotPoller` itself is tested.

@@ -1,57 +1,110 @@
 #include "cshell.h"
-#include "assert/advanced_assert.h"
 
-#include <QDebug>
 
 #import <Foundation/Foundation.h>
 #import <AppKit/NSWorkspace.h>
 
-#include <stdint.h>
-#include <sys/syslimits.h>
+#include <utility>
 
-NSString* wstring2nsstring(const std::wstring& str)
+std::vector<OsShell::TrashFailure> OsShell::moveItemsToTrashThroughNSWorkspace(const QStringList& paths)
 {
-	if (!str.empty())
+	std::vector<TrashFailure> failures;
+	@autoreleasepool
 	{
-		assert_and_return_r(str.length() <= PATH_MAX, @"");
+		NSMutableArray<NSURL*>* urls = [NSMutableArray arrayWithCapacity:(NSUInteger)paths.size()];
+		for (const QString& path : paths)
+			[urls addObject:[NSURL fileURLWithPath:path.toNSString()]];
 
-		uint16_t utf16string[PATH_MAX + 1];
-		for (size_t i = 0, n = str.length(); i < n; ++i)
+		// Retained: the completion handler's arguments are not guaranteed to outlive it
+		__block NSDictionary<NSURL*, NSURL*>* trashedUrls = nil;
+		__block NSError* trashError = nil;
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		[[NSWorkspace sharedWorkspace] recycleURLs:urls completionHandler:^(NSDictionary<NSURL*, NSURL*>* newURLs, NSError* error) {
+			trashedUrls = [newURLs retain];
+			trashError = [error retain];
+			dispatch_semaphore_signal(done);
+		}];
+		dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+		dispatch_release(done);
+
+		// One error describes the whole batch
+		const QString reason = trashError ? QString::fromNSString(trashError.localizedDescription) : QStringLiteral("Unknown error");
+		for (NSUInteger i = 0; i < urls.count; ++i)
 		{
-			assert_r(str[i] <= std::numeric_limits<uint16_t>::max());
-			utf16string[i] = static_cast<uint16_t>(str[i]);
+			if (trashedUrls[urls[i]] == nil)
+				failures.push_back({ .path = paths[(qsizetype)i], .reason = reason });
 		}
-		utf16string[str.length()] = 0; // null-terminator
 
-		return [NSString stringWithFormat:@"%S", const_cast<const uint16_t*>(utf16string)];
+		[trashedUrls release];
+		[trashError release];
 	}
-	else
-		return @"";
+
+	return failures;
 }
 
-bool OsShell::deleteItems(const std::vector<std::wstring>& items, bool moveToTrash, void* /*parentWindow*/)
+static QString standardizedPath(NSURL* url)
 {
-	assert_and_return_message_r(moveToTrash, "This method can only move files to trash", false);
+	return QString::fromNSString(url.URLByStandardizingPath.path);
+}
 
-	NSMutableArray<NSURL *> *files = [[NSMutableArray alloc] init];
-
-	@try {
-		for (auto &&path : items)
+std::vector<OsShell::ApplicationBundle> OsShell::applicationsToOpen(const QStringList& paths)
+{
+	std::vector<ApplicationBundle> applications;
+	@autoreleasepool
+	{
+		NSWorkspace* workspace = [NSWorkspace sharedWorkspace];
+		QStringList applicationPaths; // The first path's, in preference order
+		for (qsizetype i = 0; i < paths.size(); ++i)
 		{
-			NSString *str = wstring2nsstring(path);
-			NSURL *url = [[NSURL alloc] initFileURLWithPath:str];
-			[files addObject:url];
+			NSURL* url = [NSURL fileURLWithPath:paths[i].toNSString()];
+			QStringList pathApplications;
+			if (NSURL* defaultApplication = i == 0 ? [workspace URLForApplicationToOpenURL:url] : nil)
+				pathApplications.push_back(standardizedPath(defaultApplication));
+			for (NSURL* application in [workspace URLsForApplicationsToOpenURL:url])
+			{
+				if (const QString applicationPath = standardizedPath(application); !pathApplications.contains(applicationPath))
+					pathApplications.push_back(applicationPath);
+			}
+
+			if (i == 0)
+				applicationPaths = std::move(pathApplications);
+			else
+				applicationPaths.removeIf([&pathApplications](const QString& applicationPath) { return !pathApplications.contains(applicationPath); });
+		}
+
+		for (const QString& applicationPath : applicationPaths)
+		{
+			NSString* name = nil;
+			[[NSURL fileURLWithPath:applicationPath.toNSString()] getResourceValue:&name forKey:NSURLLocalizedNameKey error:nil];
+			QString displayName = name ? QString::fromNSString(name) : applicationPath.section('/', -1);
+			if (displayName.endsWith(QStringLiteral(".app")))
+				displayName.chop(4);
+
+			applications.push_back({ .name = std::move(displayName), .path = applicationPath });
 		}
 	}
-	@catch(NSException* e) {
-		qInfo() << QString::fromNSString(e.description);
-		return false;
+
+	return applications;
+}
+
+void OsShell::openInApplication(const QStringList& paths, const QString& applicationPath, std::function<void(const QString& reason)> onFailure)
+{
+	@autoreleasepool
+	{
+		NSMutableArray<NSURL*>* urls = [NSMutableArray arrayWithCapacity:(NSUInteger)paths.size()];
+		for (const QString& path : paths)
+			[urls addObject:[NSURL fileURLWithPath:path.toNSString()]];
+
+		// The handler runs on a background queue
+		[[NSWorkspace sharedWorkspace] openURLs:urls withApplicationAtURL:[NSURL fileURLWithPath:applicationPath.toNSString()]
+			configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:^(NSRunningApplication*, NSError* error) {
+				if (!error)
+					return;
+
+				const QString reason = error.localizedDescription.length > 0 ? QString::fromNSString(error.localizedDescription) : QStringLiteral("Unknown error");
+				dispatch_async(dispatch_get_main_queue(), ^{
+					onFailure(reason);
+				});
+			}];
 	}
-
-	[[NSWorkspace sharedWorkspace] recycleURLs:files completionHandler:^(NSDictionary* /*newURLs*/, NSError *error) {
-		if (error != nil)
-			qInfo() << QString::fromNSString(error.localizedDescription);
-	}];
-
-	return true;
 }

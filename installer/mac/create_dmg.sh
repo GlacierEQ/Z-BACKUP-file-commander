@@ -1,5 +1,8 @@
 #!/bin/sh
 
+# Builds the app in release and packs it into FileCommander.dmg. Runs from the repository root: create_dmg.sh [Qt kit directory]
+# Without the argument, the Qt kit is found as resolve_qmake in scripts/private/qmake_build.sh describes.
+
 set -e
 
 MYSELF="$(basename $0)"
@@ -7,72 +10,86 @@ MYSELF="$(basename $0)"
 VOL="FileCommander"
 
 APPDIR="FileCommander.app"
+BUNDLE="bin/release/${APPDIR}"
+EXECUTABLE="${BUNDLE}/Contents/MacOS/FileCommander"
 
-QTPATH=$1
+ROOT_DIR="$(pwd)"
+
+if [ $# -gt 0 ]; then
+	QT_ROOT_DIR="$1"
+	export QT_ROOT_DIR
+fi
+SCRIPT_DIR="${ROOT_DIR}/scripts"
+. "${SCRIPT_DIR}/private/qmake_build.sh"
+resolve_qmake
+QT_BINS="$("${QMAKE}" -query QT_INSTALL_BINS)"
 
 rm -rf bin
 echo "${MYSELF}: Building the app"
-${QTPATH}/bin/qmake -spec macx-clang -r -config release CONFIG+=release "DEFINES+=NDEBUG"
-make -j
+"${SCRIPT_DIR}/build_app.sh"
+
+# The terminal UI ships inside the bundle and uses its frameworks
+TERMINAL_EXECUTABLE="${BUNDLE}/Contents/MacOS/fcterm"
+mv bin/release/fcterm "${TERMINAL_EXECUTABLE}"
 
 echo "${MYSELF}: deploying Qt frameworks"
-${QTPATH}/bin/macdeployqt bin/release/x64/${APPDIR}
+# macdeployqt exits 0 even when it deploys nothing: its ERROR lines count as a failure too
+DEPLOY_STATUS=0
+DEPLOY_OUTPUT="$("${QT_BINS}/macdeployqt" "${BUNDLE}" "-executable=${TERMINAL_EXECUTABLE}" 2>&1)" || DEPLOY_STATUS=$?
+echo "${DEPLOY_OUTPUT}"
+if [ ${DEPLOY_STATUS} -ne 0 ] || echo "${DEPLOY_OUTPUT}" | grep -q "^ERROR"; then
+	echo "${MYSELF}: macdeployqt failed, refusing to package an undeployed bundle" >&2
+	exit 1
+fi
+
+# The Qt kit is universal: macdeployqt copies slices for every architecture, and the app loads only its own
+APP_ARCHS="$(lipo -archs "${EXECUTABLE}")"
+case "${APP_ARCHS}" in
+	*" "*)
+		echo "${MYSELF}: the app is universal (${APP_ARCHS}), keeping every slice"
+		;;
+	*)
+		echo "${MYSELF}: thinning the bundle to ${APP_ARCHS}"
+		find "${BUNDLE}" -type f | while IFS= read -r FILE; do
+			if lipo -archs "${FILE}" 2>/dev/null | grep -q " "; then
+				lipo "${FILE}" -thin "${APP_ARCHS}" -output "${FILE}"
+			fi
+		done
+		;;
+esac
+
+# Thinning invalidates the ad-hoc signatures macdeployqt applied: Apple Silicon kills arm64 code without a valid one at load.
+# Ad-hoc ("-") needs no certificate.
+echo "${MYSELF}: re-signing ${BUNDLE} ad-hoc"
+codesign --force --deep --sign - "${BUNDLE}"
+if ! codesign --verify --deep --strict "${BUNDLE}"; then
+	echo "${MYSELF}: ${BUNDLE} fails signature verification, refusing to package it" >&2
+	exit 1
+fi
 
 echo "${MYSELF}: creating DMG"
 
-cd bin/release/x64
+cd bin/release
 
 DMG="${VOL}.dmg"
-TMP_DMG="tmp_$$_${DMG}"
+STAGE="dmg-staging"
 
-# create temporary image
-hdiutil create "${TMP_DMG}" -ov -fs "HFS+" -volname "${VOL}" -size 200m
-hdiutil attach "${TMP_DMG}"
+rm -rf "${STAGE}"
+mkdir "${STAGE}"
+cp -R "./${APPDIR}" "${STAGE}/"
+ln -s /Applications "${STAGE}/"
 
-cp -R ./${APPDIR} /Volumes/${VOL}/
-ln -s /Applications /Volumes/${VOL}/
+# -srcfolder populates via a private nobrowse mount - no volume appears under /Volumes for Spotlight to grab and pin.
+# Retried: on CI runners hdiutil still fails intermittently with "Resource busy".
+ATTEMPT=1
+until hdiutil create "${DMG}" -ov -volname "${VOL}" -fs "HFS+" -format ULMO -srcfolder "${STAGE}"; do
+	[ ${ATTEMPT} -lt 3 ] || exit 1
+	ATTEMPT=$((ATTEMPT + 1))
+	echo "${MYSELF}: hdiutil failed, retrying (attempt ${ATTEMPT})"
+	sleep 10
+done
 
-hdiutil detach "/Volumes/${VOL}"
-hdiutil resize "${TMP_DMG}" -size min
-sleep 5
-hdiutil attach "${TMP_DMG}"
-sleep 2
-
-# echo '
-# tell application "Finder"
-#   tell disk "'${VOL}'"
-#     open
-#     tell container window
-#       set current view to icon view
-#       set toolbar visible to false
-#       set statusbar visible to false
-#       set the bounds to {400, 100, 899, 356}
-#       set statusbar visible to false
-#     end tell
-
-#     set opts to the icon view options of container window
-#     tell opts
-#       set icon size to 72
-#       set arrangement to not arranged
-#     end tell
-
-#     delay 5
-#     set position of item "Applications" of container window to {400, 90}
-#     set position of item "'${APPDIR}'" of container window to {100, 90}
-#     delay 5
-#   end tell
-# end tell
-# ' | osascript
-
-sleep 2
-hdiutil detach "/Volumes/${VOL}"
-sleep 5
-diskutil unmount "/Volumes/${VOL}" || true
-
-#convert to compressed image, delete temp image
-rm -f "$DMG"
-hdiutil convert "${TMP_DMG}" -format UDZO -o "${DMG}"
-rm -f "${TMP_DMG}"
-mv "${DMG}" ../../../
+rm -rf "${STAGE}"
+mv "${DMG}" "${ROOT_DIR}/"
 
 echo "${MYSELF}: ready for distribution: ${DMG}"

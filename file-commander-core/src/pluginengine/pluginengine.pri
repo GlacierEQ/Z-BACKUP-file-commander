@@ -1,5 +1,7 @@
 HEADERS += \
-	src/pluginengine/cpluginengine.h
+	$$PWD/cpluginengine.h \
+	$$PWD/cpluginproxyimpl.h
 
 SOURCES += \
-	src/pluginengine/cpluginengine.cpp
+	$$PWD/cpluginengine.cpp \
+	$$PWD/cpluginproxyimpl.cpp

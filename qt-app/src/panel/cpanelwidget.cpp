@@ -1,68 +1,164 @@
 #include "cpanelwidget.h"
+
+#include "cbreadcrumbbar.h"
+#include "cdrivebar.h"
+#include "columns.h"
+#include "cvolumeusagebar.h"
+#include "fileclipboard.h"
+#include "filecontextmenu.h"
 #include "filelistwidget/cfilelistfilterdialog.h"
 #include "filelistwidget/model/cfilelistmodel.h"
-#include "shell/cshell.h"
-#include "columns.h"
-#include "filelistwidget/model/cfilelistsortfilterproxymodel.h"
-#include "pluginengine/cpluginengine.h"
-#include "../favoritelocationseditor/cfavoritelocationseditor.h"
-#include "iconprovider/ciconprovider.h"
-#include "filesystemhelperfunctions.h"
-#include "filesystemhelpers/filesystemhelpers.hpp"
-#include "cfilemanipulator.h"
-#include "settings/csettings.h"
+#include "tabviewstates.h"
+
+#include "cmainwindow.h"
+#include "themes/theme.h"
+
+#include "favoritelocationseditor/cfavoritelocationseditor.h"
+#include "favoritelocationseditor/cfavoritelocationspopup.h"
+
 #include "settings.h"
-#include "qtcore_helpers/qdatetime_helpers.hpp"
-#include "widgets/clineedit.h"
-#include "widgets/layouts/cflowlayout.h"
+#include "shell/cshell.h"
+#include "filesystemhelperfunctions.h"
 
-#include "system/ctimeelapsed.h"
 
-#include <3rdparty/ankerl/unordered_dense.h>
+// Submodule includes
+#include "assert/advanced_assert.h"
+#include "directoryscan/thinioqstring.h"
+#include "fileoperations/fileoperationtexts.h"
+#include "fileoperations/fileoperationtypes.h"
+#include "fileoperations/inlinerename.h"
+#include "fileoperationsui/usermessagebox.h"
+#include "paths/pathsyntax.h"
+#include "qtcore_helpers/displayformatting.hpp"
+#include "shelloperations/cshelloperationrunner.h"
+#include "shelloperations/shellfileoperations.h"
+#include "theme/cthemecontroller.h"
+#include "theme/ctintedsvgiconengine.h"
+#include "timing/ctimeelapsed.h"
+#include "utils/naturalsorting/cnaturalsorterqcollator.h"
+#include "widgets/cfadingnotice.h"
+#include "widgets/ctabstrip.h"
+#include "widgets/widgetutils.h"
+
 
 DISABLE_COMPILER_WARNINGS
 #include "ui_cpanelwidget.h"
 
+#include <QApplication>
+#include <QBoxLayout>
 #include <QClipboard>
-#include <QCompleter>
 #include <QDebug>
-#include <QInputDialog>
+#include <QHeaderView>
+#include <QHelpEvent>
+#include <QImage>
+#include <QItemSelectionModel>
+#include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPalette>
+#include <QPolygon>
 #include <QPushButton>
+#include <QScopedValueRollback>
+#include <QSettings>
 #include <QShortcut>
+#include <QSizePolicy>
+#include <QSpacerItem>
+#include <QStyle>
+#include <QTimer>
+#include <QToolTip>
+#include <QUrl>
 #include <QWheelEvent>
 RESTORE_COMPILER_WARNINGS
 
-#include <assert.h>
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <optional>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+// Set while the panel is the active one. themes/stylesheet.cpp has rules for it.
+static constexpr char activePanelProperty[] = "activePanel";
+
+// The inner line of a double frame is this far inside the outer one
+static constexpr int doubleFrameLineOffset = 3;
+
+// Both lines and the gap between them included
+[[nodiscard]] static int flatFrameWidth(const Theme& theme)
+{
+	return theme.panelFrame == PanelFrame::Double ? doubleFrameLineOffset + 1 : 1;
+}
+
+// A frame's line, `inset` px inside its outer line `outer`. Where the current tab is open into the frame, the line runs up around it.
+[[nodiscard]] static QPolygon frameLine(const QRect& outer, const std::optional<QRect>& openTab, const int inset)
+{
+	const QRect box = outer.adjusted(inset, inset, -inset, -inset);
+	QPolygon line;
+	line << box.bottomLeft() << box.topLeft();
+	if (openTab)
+	{
+		const QRect tab = openTab->adjusted(inset, inset, -inset, 0);
+		line << QPoint{ tab.left(), box.top() } << tab.topLeft() << tab.topRight() << QPoint{ tab.right(), box.top() };
+	}
+	line << box.topRight() << box.bottomRight();
+	return line;
+}
 
 CPanelWidget::CPanelWidget(QWidget *parent) noexcept :
 	QWidget(parent),
 	ui(new Ui::CPanelWidget)
 {
 	ui->setupUi(this);
+	setAttribute(Qt::WA_StyledBackground); // A QWidget subclass paints no stylesheet background or border without it
 
 	ui->_infoLabel->clear();
 	ui->_driveInfoLabel->clear();
+	ui->_driveUsageBar->hide();
+	assert_r(connect(ui->_driveButtonsWidget, &CDriveBar::volumeClicked, this, [this](const uint64_t volumeId) {
+		if (const auto message = _controller->switchToVolume(_panelPosition, volumeId))
+			showUserMessage(this, *message);
 
-	ui->_pathNavigator->setLineEdit(new CLineEdit);
-	ui->_pathNavigator->lineEdit()->setFocusPolicy(Qt::ClickFocus);
+		ui->_list->setFocus();
+	}));
+	// Looked up on request: the menu and the tooltip show the volume as it is now, not as it was when the button was made
+	assert_r(connect(ui->_driveButtonsWidget, &CDriveBar::volumeContextMenuRequested, this, [this](const uint64_t volumeId) {
+		if (const std::optional<VolumeInfo> volume = _controller->volumeInfoById(volumeId))
+			FileContextMenu::showForVolume(*volume, this, *_shellOperations);
+	}));
+	ui->_driveButtonsWidget->setVolumeToolTipBuilder([this](const uint64_t volumeId) {
+		const std::optional<VolumeInfo> volume = _controller->volumeInfoById(volumeId);
+		return volume ? volumeToolTip(*volume) : QString{};
+	});
 
-	auto* completer = ui->_pathNavigator->completer();
-	completer->setCompletionMode(QCompleter::PopupCompletion);
-	completer->setFilterMode(Qt::MatchContains);
+	const auto dimTextColor = [] { return QApplication::palette().color(QPalette::PlaceholderText); };
+	ui->_btnFavs->setIcon(tintedSvgIcon(QSL(":/theme/star.svg"), dimTextColor));
+	ui->_btnToRoot->setIcon(tintedSvgIcon(QSL(":/theme/go_to_root.svg"), dimTextColor));
 
-	ui->_pathNavigator->setHistoryMode(true);
-	ui->_pathNavigator->installEventFilter(this);
-	assert_r(connect(ui->_pathNavigator, &CHistoryComboBox::textActivated, this, &CPanelWidget::pathFromHistoryActivated));
-	assert_r(connect(ui->_pathNavigator, &CHistoryComboBox::itemActivated, this, &CPanelWidget::pathFromHistoryActivated));
+	assert_r(connect(ui->_breadcrumbBar, &CBreadcrumbBar::pathEntered, this, &CPanelWidget::goToEnteredPath));
+	assert_r(connect(ui->_breadcrumbBar, &CBreadcrumbBar::editingCancelled, this, [this] { ui->_list->setFocus(); }));
+	assert_r(connect(ui->_breadcrumbBar, &CBreadcrumbBar::goToAncestorRequested, this, [this](const QString& ancestorPath, const QString& childOnPath) {
+		ui->_list->setFocus();
+		// The cursor goes to the folder the path led through, where it still exists
+		if (const CFileSystemObject child{ childOnPath }; child.exists())
+			_controller->goToItem(_panelPosition, child);
+		else
+			_controller->setPath(_panelPosition, ancestorPath, refreshCauseOther);
+	}));
+	assert_r(connect(ui->_breadcrumbBar, &CBreadcrumbBar::folderMenuRequested, this, &CPanelWidget::fillFolderMenu));
 
 	assert_r(connect(ui->_list, &CFileListView::contextMenuRequested, this, &CPanelWidget::showContextMenuForItems));
 	assert_r(connect(ui->_list, &CFileListView::keyPressed, this, &CPanelWidget::fileListViewKeyPressed));
+	assert_r(connect(ui->_list, &CFileListView::itemMiddleClicked, this, &CPanelWidget::onItemMiddleClicked));
 
-	assert_r(connect(ui->_driveInfoLabel, &CClickableLabel::doubleClicked, this, &CPanelWidget::showFavoriteLocationsMenu));
-	assert_r(connect(ui->_btnFavs, &QPushButton::clicked, this, [&]{showFavoriteLocationsMenu(mapToGlobal(ui->_btnFavs->geometry().bottomLeft()));}));
+	const auto showFavoritesUnderButton = [this] { showFavoriteLocationsPopup(ui->_btnFavs->mapToGlobal(ui->_btnFavs->rect().bottomLeft())); };
+	assert_r(connect(ui->_driveInfoLabel, &CClickableLabel::doubleClicked, this, &CPanelWidget::showFavoriteLocationsPopup));
+	assert_r(connect(ui->_btnFavs, &QPushButton::clicked, this, showFavoritesUnderButton));
+	new QShortcut(QKeySequence(QSL("Ctrl+D")), this, showFavoritesUnderButton, Qt::WidgetWithChildrenShortcut);
 	assert_r(connect(ui->_btnToRoot, &QToolButton::clicked, this, &CPanelWidget::toRoot));
 
 	_filterDialog = new CFileListFilterDialog(ui->_list);
@@ -72,7 +168,25 @@ CPanelWidget::CPanelWidget(QWidget *parent) noexcept :
 
 	ui->_list->addEventObserver(this);
 
+	_oldFrameHoldTimer = new QTimer{ this };
+	_oldFrameHoldTimer->setSingleShot(true);
+	_oldFrameHoldTimer->setInterval(100);
+	assert_r(connect(_oldFrameHoldTimer, &QTimer::timeout, this, &CPanelWidget::endOldFrameHold));
+
+	_flattenedListingProgressNotice = new CFadingNotice{ ui->_list };
+	_progressPollTimer = new QTimer{ this };
+	_progressPollTimer->setInterval(250); // The first update waits an interval, so a quick listing shows no notice
+	assert_r(connect(_progressPollTimer, &QTimer::timeout, this, &CPanelWidget::showBackgroundProgress));
+
+	_frameGlow = std::make_unique<CGlowUnderlay>(*this, [this] { return frameGlow(); });
+	// A TabsOnFrame frame runs around the current tab
+	assert_r(connect(ui->_tabBar, &CTabStrip::currentChanged, this, &CPanelWidget::updateFrame));
+	assert_r(connect(ui->_tabBar, &CTabStrip::currentTabGeometryChanged, this, &CPanelWidget::updateFrame));
+
 	onSettingsChanged();
+
+	applyTheme();
+	assert_r(connect(&CThemeController::instance(), &CThemeController::themeChanged, this, &CPanelWidget::applyTheme));
 
 	new QShortcut(QKeySequence(Qt::Key_Space), this, SLOT(onSpacePressed()), nullptr, Qt::WidgetWithChildrenShortcut);
 	new QShortcut(QKeySequence(Qt::Key_Insert), this, SLOT(invertCurrentItemSelection()), nullptr, Qt::WidgetWithChildrenShortcut);
@@ -80,17 +194,27 @@ CPanelWidget::CPanelWidget(QWidget *parent) noexcept :
 	new QShortcut(QKeySequence(QSL("Ctrl+X")), this, SLOT(cutSelectionToClipboard()), nullptr, Qt::WidgetWithChildrenShortcut);
 	new QShortcut(QKeySequence(QSL("Ctrl+V")), this, SLOT(pasteSelectionFromClipboard()), nullptr, Qt::WidgetWithChildrenShortcut);
 	new QShortcut(QKeySequence(QSL("Ctrl+Shift+V")), this, [this] { pasteSelectionFromClipboard(true); }, Qt::WidgetWithChildrenShortcut);
+
+	for (int i = 1; i <= 9; ++i)
+		new QShortcut(QKeySequence(QSL("Ctrl+%1").arg(i)), this, [this, i] { switchToTabByPosition(i - 1); }, Qt::WidgetWithChildrenShortcut);
 }
 
 CPanelWidget::~CPanelWidget() noexcept
 {
+	if (_iconProvider)
+		_iconProvider->removeIconsChangedListener(this);
+
 	delete ui;
 }
 
-void CPanelWidget::init(CController* controller)
+void CPanelWidget::init(CController* controller, CShellOperationRunner& shellOperations, CIconProvider& iconProvider)
 {
 	assert_debug_only(controller);
 	_controller = controller;
+	_shellOperations = &shellOperations;
+	_iconProvider = &iconProvider;
+
+	_iconProvider->addIconsChangedListener(this);
 }
 
 void CPanelWidget::setFocusToFileList()
@@ -98,33 +222,85 @@ void CPanelWidget::setFocusToFileList()
 	ui->_list->setFocus();
 }
 
-QByteArray CPanelWidget::savePanelState() const
+void CPanelWidget::focusPathNavigatorWithPathSelected()
 {
-	return ui->_list->header()->saveState();
+	ui->_breadcrumbBar->startEditing();
 }
 
-bool CPanelWidget::restorePanelState(const QByteArray& state)
+void CPanelWidget::setShownAsActivePanel(const bool active)
 {
-	if (!state.isEmpty())
+	ui->_list->setShownAsActivePanel(active);
+
+	if (property(activePanelProperty).toBool() == active)
+		return;
+
+	setProperty(activePanelProperty, active);
+	// A stylesheet matches property selectors only while polishing a widget; the tabs and the drive buttons have rules on this panel's property too
+	std::vector<QWidget*> widgets{ this };
+	for (const QWidget* buttonParent : std::array<const QWidget*, 2>{ ui->_tabBar, ui->_driveButtonsWidget })
 	{
-		ui->_list->setHeaderAdjustmentRequired(false);
-		return ui->_list->header()->restoreState(state);
+		for (QPushButton* button : buttonParent->findChildren<QPushButton*>(Qt::FindDirectChildrenOnly))
+			widgets.push_back(button);
 	}
-	else
+	for (QWidget* widget : widgets)
 	{
-		ui->_list->setHeaderAdjustmentRequired(true);
-		return false;
+		style()->unpolish(widget);
+		style()->polish(widget);
+	}
+	ui->_breadcrumbBar->setShownAsActive(active);
+	ui->_driveUsageBar->setShownAsActive(active);
+	updateFrame();
+}
+
+void CPanelWidget::paintEvent(QPaintEvent* /*event*/)
+{
+	const Theme& theme = appliedTheme();
+	if (theme.structure != ThemeStructure::Flat)
+		return; // the stylesheet draws the border of a rounded panel
+
+	const FlatFrame frame = flatFrame();
+	const bool active = property(activePanelProperty).toBool();
+	const CBasePalette& palette = theme.palette;
+	const bool tabsOnFrame = theme.panelLayout == PanelLayout::TabsOnFrame;
+	QPainter painter{ this };
+	// Covers the inside of the frame: the glow, which an ancestor paints, must show outside it only
+	if (tabsOnFrame)
+		painter.fillPath(outlineOf(frame), active && theme.fileList.activeBackground.isValid() ? theme.fileList.activeBackground : palette.surface);
+
+	painter.setPen(active ? palette.accent : palette.border);
+	const int lineCount = theme.panelFrame == PanelFrame::Double ? 2 : 1;
+	for (int line = 0; line < lineCount; ++line)
+	{
+		const int inset = line * doubleFrameLineOffset;
+		painter.drawPolygon(frameLine(frame.outerLine, frame.openTab, inset));
+		if (frame.closedTab)
+			painter.drawPolygon(frameLine(*frame.closedTab, std::nullopt, inset));
+	}
+
+	if (tabsOnFrame)
+	{
+		// Midway between the file list and the drives, from one side's innermost line to the other's
+		const int y = (ui->_list->geometry().bottom() + ui->driveRowLayout->geometry().top()) / 2;
+		const int inset = flatFrameWidth(theme);
+		painter.setPen(palette.borderStrong);
+		painter.drawLine(frame.outerLine.left() + inset, y, frame.outerLine.right() - inset, y);
 	}
 }
 
-QByteArray CPanelWidget::savePanelGeometry() const
+void CPanelWidget::saveTabViewStates() const
 {
-	return ui->_list->header()->saveGeometry();
+	TabColumnLayouts layouts;
+	layouts.reserve(_tabs.size());
+	for (int i = 0; i < (int)_tabs.size(); ++i)
+		layouts.emplace_back(tabIdAt(i), columnLayoutOfTab(i));
+
+	saveTabColumnLayouts(_panelPosition, layouts);
 }
 
-bool CPanelWidget::restorePanelGeometry(const QByteArray& state)
+CFileListView::ColumnLayout CPanelWidget::columnLayoutOfTab(int index) const
 {
-	return ui->_list->header()->restoreGeometry(state);
+	// A tab's stored layout is only refreshed when switching away from it, so for the active one the view's is newer.
+	return index == _activeTab ? ui->_list->columnLayout() : _tabs[(size_t)index].columnLayout;
 }
 
 QString CPanelWidget::currentDirPathNative() const
@@ -137,169 +313,562 @@ Panel CPanelWidget::panelPosition() const
 	return _panelPosition;
 }
 
-void CPanelWidget::setPanelPosition(Panel p)
+void CPanelWidget::initPanel(Panel p)
 {
-	assert_r(_panelPosition == Panel::UnknownPanel && !_model);
+	assert_r(_panelPosition == Panel::UnknownPanel && _tabs.empty());
 	_panelPosition = p;
 
 	ui->_list->installEventFilter(this);
 	ui->_list->viewport()->installEventFilter(this);
-	ui->_list->setPanelPosition(p);
 
-	_model = new(std::nothrow) CFileListModel(p, this);
-	assert_r(connect(_model, &CFileListModel::itemEdited, this, &CPanelWidget::renameItem));
+	ui->_tabBar->installEventFilter(this); // For the tabs' tooltips, and for the frame, which runs along the strip's bottom
+	assert_r(connect(ui->_tabBar, &CTabStrip::currentChanged, this, &CPanelWidget::onTabBarCurrentChanged));
+	assert_r(connect(ui->_tabBar, &CTabStrip::tabCloseRequested, this, &CPanelWidget::onTabBarCloseRequested));
+	assert_r(connect(ui->_tabBar, &CTabStrip::tabMoved, this, &CPanelWidget::onTabBarTabMoved));
+	assert_r(connect(ui->_tabBar, &CTabStrip::customContextMenuRequested, this, &CPanelWidget::showContextMenuForTab));
 
-	_sortModel = new(std::nothrow) CFileListSortFilterProxyModel(this);
-	_sortModel->setFilterCaseSensitivity(Qt::CaseInsensitive);
-	_sortModel->setFilterRole(FullNameRole);
-	_sortModel->setPanelPosition(p);
-	_sortModel->setSourceModel(_model);
+	// Mirror however many tabs CController restored for this side (usually one, but persisted multi-tab state may have more).
+	const std::vector<qulonglong> ids = _controller->tabIds(p);
+	const qulonglong activeId = _controller->activeTabId(p);
 
-	ui->_list->setModel(_sortModel);
-	assert_r(connect(_sortModel, &QSortFilterProxyModel::modelAboutToBeReset, ui->_list, &CFileListView::modelAboutToBeReset));
-	assert_r(connect(_sortModel, &CFileListSortFilterProxyModel::sorted, ui->_list, [this](){
-		ui->_list->scrollTo(ui->_list->currentIndex());
-	}));
+	const TabColumnLayouts storedLayouts = loadTabColumnLayouts(p);
+	// With no layout read, the side's legacy header state applies to every tab, sorting included
+	const LegacySideHeaderState legacyState = storedLayouts.empty() ? loadLegacySideHeaderState(p) : LegacySideHeaderState{};
+	const auto restoredColumnLayout = [&](qulonglong tabId) {
+		const auto stored = std::find_if(storedLayouts.cbegin(), storedLayouts.cend(), [tabId](const auto& layout) { return layout.first == tabId; });
+		return stored != storedLayouts.cend() ? stored->second : legacyState.columnLayout;
+	};
 
-	_selectionModel = ui->_list->selectionModel(); // can only be called after setModel
-	assert_r(_selectionModel);
-	assert_r(connect(_selectionModel, &QItemSelectionModel::selectionChanged, this, &CPanelWidget::selectionChanged));
-	assert_r(connect(_selectionModel, &QItemSelectionModel::currentChanged, this, &CPanelWidget::currentItemChanged));
+	int activeIndex = 0;
+	for (const qulonglong id : ids)
+	{
+		if (legacyState.sorting)
+			_controller->setTabSorting(p, id, legacyState.sorting->first, legacyState.sorting->second);
+
+		if (const int index = appendTab(id, restoredColumnLayout(id)); id == activeId)
+			activeIndex = index;
+	}
+	{
+		const QSignalBlocker block(ui->_tabBar);
+		ui->_tabBar->setCurrentIndex(activeIndex);
+	}
+	activateTab(activeIndex);
+	updateTabBarVisibility();
+
+	// Replaces the legacy state at once: a later start would otherwise migrate its sorting again, over newer sorting
+	if (legacyState.sorting)
+		saveTabViewStates();
 
 	_controller->setPanelContentsChangedListener(p, this);
-
 	_controller->setVolumesChangedListener(this);
-	_controller->panel(_panelPosition).addCurrentItemChangeListener(this);
+	_controller->setCurrentItemChangedListener(p, this);
 }
 
-// Returns the list of items added to the view
-void CPanelWidget::fillFromList(FileListRefreshCause operation)
+int CPanelWidget::appendTab(const qulonglong tabId, const CFileListView::ColumnLayout& columnLayout)
 {
-	CTimeElapsed timer{ true };
+	PanelTab& tab = _tabs.emplace_back();
+	tab.model = new CFileListModel(_iconProvider, {}, this);
+	tab.model->setDropHandler([this](const QList<QUrl>& urls, Qt::DropAction action, const QString& destinationPath) {
+		return dropUrls(urls, action, destinationPath);
+	});
+	assert_r(connect(tab.model, &CFileListModel::itemEdited, this, &CPanelWidget::renameItem));
+	assert_r(connect(tab.model, &QAbstractItemModel::modelAboutToBeReset, ui->_list, &CFileListView::modelAboutToBeReset));
+	assert_r(connect(tab.model, &CFileListModel::sorted, ui->_list, [this](){
+		ui->_list->scrollTo(ui->_list->currentIndex());
+	}));
+	// Only the model on screen is sorted by the header
+	assert_r(connect(tab.model, &CFileListModel::sorted, this, [this, model = tab.model, tabId]() {
+		if (model == _model)
+			_controller->setTabSorting(_panelPosition, tabId, sortFieldOf(model->sortColumn()), model->sortOrder());
+	}));
 
-	disconnect(_selectionModel, &QItemSelectionModel::currentChanged, this, &CPanelWidget::currentItemChanged);
+	const CPanel& coreTab = _controller->tabById(_panelPosition, tabId);
+	tab.model->sort(columnOf(coreTab.sortField()), coreTab.sortOrder());
+	tab.columnLayout = columnLayout;
 
-	const QString previousFolder = _directoryCurrentlyBeingDisplayed;
-	const QModelIndex previousCurrentIndex = _selectionModel->currentIndex();
+	// Each tab owns its selection model (parented to the widget, not the view) so it survives the view->setModel() swaps.
+	tab.selectionModel = new QItemSelectionModel(tab.model, this);
+	assert_r(connect(tab.selectionModel, &QItemSelectionModel::selectionChanged, this, &CPanelWidget::selectionChanged));
+	assert_r(connect(tab.selectionModel, &QItemSelectionModel::currentChanged, this, &CPanelWidget::currentItemChanged));
 
-	_model->onPanelContentsChanged(_controller->panel(_panelPosition).itemHashes());
-
-	auto indexUnderCursor = _sortModel->index(0, 0);
-
-	// Setting the cursor position as appropriate
-	if (operation == refreshCauseCdUp)
+	int index = 0;
 	{
-		const auto previousFolderHash = CFileSystemObject{ previousFolder }.hash();
-		if (const auto index = indexByHash(previousFolderHash); index.isValid())
-			indexUnderCursor = index;
+		const QSignalBlocker block(ui->_tabBar);
+		index = ui->_tabBar->addTab(QString());
+		ui->_tabBar->setTabData(index, tabId);
 	}
-	else if (operation != refreshCauseForwardNavigation || CSettings().value(KEY_INTERFACE_RESPECT_LAST_CURSOR_POS).toBool())
+	updateTabText(index);
+	return index;
+}
+
+void CPanelWidget::activateTab(int index)
+{
+	assert_and_return_r(index >= 0 && index < (int)_tabs.size(), );
+	_activeTab = index;
+	PanelTab& tab = _tabs[(size_t)index];
+	_model = tab.model;
+	_selectionModel = tab.selectionModel;
+
+	// setModel() sorts the new model by the header's sort indicator (a direct call, not a signal): the indicator must hold this tab's sort first.
+	// Signals blocked: the indicator change would re-sort the model still attached.
+	QHeaderView* header = ui->_list->header();
+	{
+		const QSignalBlocker blocker(header);
+		header->setSortIndicator(_model->sortColumn(), _model->sortOrder());
+	}
+
+	ui->_list->setModel(_model);
+	ui->_list->setSelectionModel(_selectionModel);
+	ui->_list->applyColumnLayout(tab.columnLayout);
+
+	// The filter box is shared by the tabs: it shows only while this tab has a filter.
+	// Without one, the box keeps its last text for showFilterEditor() to offer again.
+	const QString nameFilter = _controller->tabById(_panelPosition, tabIdAt(index)).nameFilter();
+	if (!nameFilter.isEmpty())
+		_filterDialog->setText(nameFilter);
+	_filterDialog->setVisible(!nameFilter.isEmpty());
+
+	// Show the now-active panel's contents immediately (the CPanel may also refresh asynchronously on activation).
+	fillFromPanel(refreshCauseOther);
+	// setModel() left another tab's scroll position, which a refresh keeps
+	if (!ui->_list->restoreScrollPosition(std::exchange(tab.scrollPosition, {})))
+		ui->_list->scrollTo(ui->_list->currentIndex());
+
+	emit activeTabChanged();
+}
+
+void CPanelWidget::saveActiveTabViewState()
+{
+	if (_activeTab < 0 || _activeTab >= (int)_tabs.size())
+		return;
+
+	PanelTab& tab = activeTab();
+	tab.columnLayout = ui->_list->columnLayout();
+	tab.scrollPosition = ui->_list->scrollPosition();
+}
+
+void CPanelWidget::createNewTab()
+{
+	openPathInNewTab(_controller->panel(_panelPosition).currentDirPathPosix(), /*activate=*/true, _activeTab);
+}
+
+void CPanelWidget::openCurrentItemInNewTab()
+{
+	tryOpenItemInNewTab(_selectionModel->currentIndex(), /*activate=*/true);
+}
+
+void CPanelWidget::onItemMiddleClicked(const QModelIndex& index)
+{
+	// Middle-click opens a background tab (browser-style): don't switch the current panel away from what it's showing.
+	tryOpenItemInNewTab(index, /*activate=*/false);
+}
+
+void CPanelWidget::tryOpenItemInNewTab(const QModelIndex& index, bool activate)
+{
+	if (!index.isValid())
+		return;
+
+	const CFileSystemObject& row = _model->rowAt(index);
+	if (!row.isDir())
+		return;
+
+	// For [..] this opens the parent folder ('..' is cleaned out of the path by QFileInfo)
+	openPathInNewTab(row.fullAbsolutePath(), activate, _activeTab);
+}
+
+void CPanelWidget::openPathInNewTab(const QString& path, bool activate, int sourceIndex)
+{
+	const CFileListView::ColumnLayout columnLayout = columnLayoutOfTab(sourceIndex);
+	const qulonglong id = _controller->addTab(_panelPosition, path, activate, tabIdAt(sourceIndex));
+	const int index = appendTab(id, columnLayout);
+	updateTabBarVisibility();
+
+	if (activate)
+		ui->_tabBar->setCurrentIndex(index); // Activates through onTabBarCurrentChanged()
+}
+
+void CPanelWidget::closeCurrentTab()
+{
+	onTabBarCloseRequested(_activeTab);
+}
+
+void CPanelWidget::duplicateCurrentTab()
+{
+	duplicateTab(_activeTab);
+}
+
+void CPanelWidget::closeAllTabsExceptCurrent()
+{
+	closeAllOtherTabs(_activeTab);
+}
+
+void CPanelWidget::reopenLastClosedTab()
+{
+	const QString path = _controller->takeLastClosedTabPath(_panelPosition);
+	if (path.isEmpty())
+		return;
+
+	// The closed tab's own appearance went with it, so the new tab looks like the one on screen.
+	openPathInNewTab(path, /*activate=*/true, _activeTab);
+}
+
+void CPanelWidget::switchTabBy(const int step)
+{
+	const int count = (int)_tabs.size();
+	if (count <= 1)
+		return;
+	ui->_tabBar->setCurrentIndex(((_activeTab + step) % count + count) % count);
+}
+
+void CPanelWidget::switchToTabByPosition(int position)
+{
+	if (position < 0 || position >= (int)_tabs.size())
+		return;
+	ui->_tabBar->setCurrentIndex(position);
+}
+
+void CPanelWidget::onTabBarCurrentChanged(int index)
+{
+	if (index < 0 || index >= (int)_tabs.size())
+		return;
+
+	saveActiveTabViewState();
+
+	_controller->setActiveTab(_panelPosition, tabIdAt(index));
+	activateTab(index);
+}
+
+void CPanelWidget::onTabBarCloseRequested(int index)
+{
+	if (index < 0 || index >= (int)_tabs.size())
+		return;
+	closeTabById(tabIdAt(index));
+}
+
+void CPanelWidget::closeTabById(qulonglong id)
+{
+	if (_tabs.size() <= 1)
+		return;
+
+	const int index = tabIndexById(id);
+	if (index < 0)
+		return;
+
+	// activateTab() below restores the active tab's stored view state, so an active tab that stays open must store its live one first.
+	// Before the erase: _activeTab still indexes that tab.
+	if (index != _activeTab)
+		saveActiveTabViewState();
+
+	_controller->closeTab(_panelPosition, id);
+	const qulonglong activeId = _controller->activeTabId(_panelPosition); // post-removal active tab
+
+	// The closing tab's models are deleted only once activateTab() below has detached the view from them
+	const PanelTab closing = _tabs[(size_t)index];
+	_tabs.erase(_tabs.begin() + index);
+	int controllerActiveIndex = 0;
+	{
+		const QSignalBlocker block(ui->_tabBar);
+		ui->_tabBar->removeTab(index);
+		// The removal shifted the positions after it, so the active tab is found by id
+		controllerActiveIndex = tabIndexById(activeId);
+		assert_r(controllerActiveIndex >= 0);
+		ui->_tabBar->setCurrentIndex(controllerActiveIndex);
+	}
+	updateTabBarVisibility();
+	activateTab(controllerActiveIndex);
+
+	delete closing.selectionModel;
+	delete closing.model;
+}
+
+void CPanelWidget::onTabBarTabMoved(int from, int to)
+{
+	if (from == to)
+		return;
+
+	// The tab bar has already moved the tab and its tab data: _tabs mirrors the move to stay position-aligned
+	PanelTab movedTab = std::move(_tabs[(size_t)from]);
+	_tabs.erase(_tabs.begin() + from);
+	_tabs.insert(_tabs.begin() + to, std::move(movedTab));
+
+	if (_activeTab == from)
+		_activeTab = to;
+	else if (from < _activeTab && to >= _activeTab)
+		--_activeTab; // Shifted left into the gap
+	else if (from > _activeTab && to <= _activeTab)
+		++_activeTab; // Shifted right to make room
+
+	_controller->moveTabPosition(_panelPosition, tabIdAt(to), (size_t)to);
+}
+
+void CPanelWidget::showContextMenuForTab(QPoint pos)
+{
+	const int index = ui->_tabBar->tabAt(pos);
+	if (index < 0)
+		return;
+
+	QMenu menu;
+	QAction* duplicateTabAction = menu.addAction(tr("Duplicate tab"));
+	QAction* copyPathAction = menu.addAction(tr("Copy path to clipboard"));
+	QAction* closeTabAction = menu.addAction(tr("Close tab") + QSL("\tMMB")); // The part after '\t' renders in the shortcut column (display only)
+	closeTabAction->setEnabled(_tabs.size() > 1);
+	QAction* closeOthersAction = menu.addAction(tr("Close all other tabs"));
+	closeOthersAction->setEnabled(_tabs.size() > 1);
+
+	const QAction* chosenAction = menu.exec(ui->_tabBar->mapToGlobal(pos));
+	if (chosenAction == duplicateTabAction)
+		duplicateTab(index);
+	else if (chosenAction == copyPathAction)
+		QApplication::clipboard()->setText(shellQuotedPath(_controller->tabById(_panelPosition, tabIdAt(index)).currentDirPathNative()));
+	else if (chosenAction == closeTabAction)
+		onTabBarCloseRequested(index);
+	else if (chosenAction == closeOthersAction)
+		closeAllOtherTabs(index);
+}
+
+void CPanelWidget::duplicateTab(int index)
+{
+	// Browser-style background tab, like middle-click: don't switch away from what's currently showing.
+	openPathInNewTab(_controller->tabPath(_panelPosition, tabIdAt(index)), /*activate=*/false, index);
+}
+
+void CPanelWidget::closeAllOtherTabs(int index)
+{
+	assert_and_return_r(index >= 0 && index < (int)_tabs.size(), );
+
+	const qulonglong keepId = tabIdAt(index);
+	std::vector<qulonglong> idsToClose;
+	for (int i = 0; i < ui->_tabBar->count(); ++i)
+	{
+		const qulonglong id = tabIdAt(i);
+		if (id != keepId)
+			idsToClose.push_back(id);
+	}
+
+	for (const qulonglong id : idsToClose)
+		closeTabById(id);
+}
+
+void CPanelWidget::updateTabBarVisibility()
+{
+	ui->_tabBar->setVisible(_tabs.size() > 1 || appliedTheme().panelLayout == PanelLayout::TabsOnFrame);
+	ui->_tabBar->setTabsClosable(_tabs.size() > 1);
+}
+
+void CPanelWidget::updateTabText(int index)
+{
+	if (index >= 0 && index < ui->_tabBar->count())
+		ui->_tabBar->setTabText(index, _controller->tabName(_panelPosition, tabIdAt(index)));
+}
+
+QString CPanelWidget::tabToolTipText(int index) const
+{
+	const CPanel& tab = _controller->tabById(_panelPosition, tabIdAt(index));
+	const QString path = tab.currentDirPathNative();
+
+	// A tab that has never been activated has no listing, so there are no stats to show until it's been visited.
+	const std::optional<FolderContentsSummary> contents = tab.contentsSummary();
+	if (!contents)
+		return path;
+
+	return path % '\n' % tr("%1 folders, %2 files (%3)").arg(contents->numFolders).arg(contents->numFiles).arg(fileSizeToString(contents->size));
+}
+
+qulonglong CPanelWidget::tabIdAt(int index) const
+{
+	return ui->_tabBar->tabData(index);
+}
+
+int CPanelWidget::tabIndexById(const qulonglong id) const
+{
+	for (int i = 0; i < ui->_tabBar->count(); ++i)
+	{
+		if (tabIdAt(i) == id)
+			return i;
+	}
+
+	return -1;
+}
+
+CPanelWidget::PanelTab& CPanelWidget::activeTab()
+{
+	assert_debug_only(_activeTab >= 0 && _activeTab < (int)_tabs.size());
+	return _tabs[(size_t)_activeTab];
+}
+
+bool CPanelWidget::fillFromList(FileListRefreshCause operation, const PanelContentsChange& change)
+{
+	const QModelIndex previousCurrentIndex = _selectionModel->currentIndex();
+	const int previousCurrentRow = previousCurrentIndex.row();
+	const qulonglong previousCurrentHash = _model->itemHash(previousCurrentIndex);
+
+	const CPanel& panel = _controller->panel(_panelPosition);
+	PanelTab& tab = activeTab();
+	bool modelReset = true;
+	{
+		const QScopedValueRollback refilling{ _refillingList, true };
+		// A change that is not full describes the current view's listing: the model holds it when the navigation ids match
+		if (!change.full && tab.navigationId == panel.navigationId())
+		{
+			const CFileListView::ScrollPosition scrollPosition = ui->_list->scrollPosition();
+			_model->applyChanges(change.upserted, change.removedHashes);
+			ui->_list->restoreScrollPosition(scrollPosition);
+			modelReset = false;
+		}
+		else
+		{
+			CPanel::CommittedListing listing = panel.committedListing();
+			const std::optional<uint64_t> navigationId = listing.isCommitted ? std::optional{ panel.navigationId() } : std::nullopt;
+			// A refresh keeps the scroll position, the cursor, the selection and an open editor; a navigation starts over
+			const bool refresh = navigationId && navigationId == tab.navigationId;
+			tab.navigationId = navigationId;
+			if (!refresh)
+				tab.cursorTargetHash = 0;
+
+			if (refresh)
+			{
+				const CFileListView::ScrollPosition scrollPosition = ui->_list->scrollPosition();
+				modelReset = !_model->updateRows(std::move(listing.items));
+				ui->_list->restoreScrollPosition(scrollPosition);
+			}
+			else
+				_model->setRows(std::move(listing.items), std::move(listing.folder));
+		}
+
+		placeCursorAfterFill(operation, modelReset, previousCurrentRow, previousCurrentHash);
+	}
+	recordCurrentItem(_selectionModel->currentIndex());
+
+	return modelReset;
+}
+
+void CPanelWidget::placeCursorAfterFill(const FileListRefreshCause operation, const bool modelReset, const int previousRow, const qulonglong previousHash)
+{
+	if (const QModelIndex cursorTarget = takeListedCursorTarget(); cursorTarget.isValid())
+	{
+		ui->_list->moveCursorToItem(cursorTarget);
+		return;
+	}
+
+	if (!modelReset)
+	{
+		// The cursor follows its item; when the item is gone, it stays on the item's row
+		const QModelIndex currentIndex = _selectionModel->currentIndex();
+		if (!currentIndex.isValid() || _model->itemHash(currentIndex) != previousHash)
+			ui->_list->moveCursorToItem(_model->index(std::min(std::max(previousRow, 0), _model->rowCount() - 1), 0));
+		return;
+	}
+
+	auto indexUnderCursor = _model->index(0, 0);
+
+	// Stepping up is not a special case here: setPath() has already recorded the folder we came from as the current item for the folder we arrived at.
+	if (operation != refreshCauseForwardNavigation || QSettings().value(KEY_INTERFACE_RESPECT_LAST_CURSOR_POS, INTERFACE_RESPECT_LAST_CURSOR_POS_DEFAULT).toBool())
 	{
 		const qulonglong itemHashToSetCursorTo = _controller->currentItemHashForFolder(_panelPosition, _controller->panel(_panelPosition).currentDirPathPosix());
-		const QModelIndex itemIndexToSetCursorTo = indexByHash(itemHashToSetCursorTo, true);
+		const QModelIndex itemIndexToSetCursorTo = _model->indexByHash(itemHashToSetCursorTo);
 		if (itemIndexToSetCursorTo.isValid())
 			indexUnderCursor = itemIndexToSetCursorTo;
-		else if (previousCurrentIndex.isValid() && operation != refreshCauseCdUp && operation != refreshCauseForwardNavigation)
-			indexUnderCursor = _sortModel->index(std::min(previousCurrentIndex.row(), _sortModel->rowCount() - 1), 0);
+		else
+		{
+			if (itemHashToSetCursorTo != 0)
+				qInfo() << "Failed to find hash" << itemHashToSetCursorTo << "in" << currentDirPathNative();
+
+			if (previousRow >= 0 && operation != refreshCauseCdUp && operation != refreshCauseForwardNavigation)
+				indexUnderCursor = _model->index(std::min(previousRow, _model->rowCount() - 1), 0);
+		}
 	}
 
 	ui->_list->moveCursorToItem(indexUnderCursor);
-
-	assert_r(connect(_selectionModel, &QItemSelectionModel::currentChanged, this, &CPanelWidget::currentItemChanged));
-	currentItemChanged(_selectionModel->currentIndex(), QModelIndex());
-	selectionChanged(QItemSelection(), QItemSelection());
-
-	if (_model->rowCount() > 1000)
-		qInfo() << __FUNCTION__ << "Procesing" << _model->rowCount() << "items took" << timer.elapsed() << "ms";
 }
 
-void CPanelWidget::fillFromPanel(const CPanel &panel, FileListRefreshCause operation)
+QModelIndex CPanelWidget::takeListedCursorTarget()
 {
-	const auto previousSelection = selectedItemsHashes(true);
-	ankerl::unordered_dense::set<qulonglong> selectedItemsHashes; // For fast search
-	for (const auto slectedItemHash: previousSelection)
-		selectedItemsHashes.insert(slectedItemHash);
+	qulonglong& targetHash = activeTab().cursorTargetHash;
+	if (targetHash == 0)
+		return {};
 
-	fillFromList(operation);
-	_directoryCurrentlyBeingDisplayed = panel.currentDirPathPosix();
+	const QModelIndex target = _model->indexByHash(targetHash);
+	if (target.isValid())
+		targetHash = 0;
 
-	// Restoring previous selection
-	if (!selectedItemsHashes.empty())
-	{
-		CTimeElapsed timer(true);
-		QItemSelection selection;
-		for (int row = 0, numRows = _sortModel->rowCount(); row < numRows; ++row)
-		{
-			const qulonglong hash = hashBySortModelIndex(_sortModel->index(row, 0));
-			if (selectedItemsHashes.contains(hash))
-				selection.select(_sortModel->index(row, 0), _sortModel->index(row, 0));
-		}
+	return target;
+}
 
-		timer.start();
-		if (!selection.empty())
-			_selectionModel->select(selection, QItemSelectionModel::Rows | QItemSelectionModel::Select);
+void CPanelWidget::fillFromPanel(FileListRefreshCause operation, const PanelContentsChange& change)
+{
+	const auto fillStart = std::chrono::steady_clock::now();
 
-		if (const auto elapsedMs = timer.elapsed(); elapsedMs >= 100)
-			qInfo() << "_selectionModel->select took" << elapsedMs << "ms for" << selection.size() << "items";
-	}
+	endOldFrameHold();
+	const bool modelReset = fillFromList(operation, change);
+	// The refill can bring the listing the notice is over, a calculated folder size, or another tab with its own progress
+	showBackgroundProgress();
+	// After an update too: what the view's selection does through moves and removals is Qt's to decide
+	applyCoreSelection();
 
+	ui->_breadcrumbBar->setPath(_controller->panel(_panelPosition).currentDirPathPosix());
 	fillHistory();
-	updateCurrentVolumeButtonAndInfoLabel();
+	updateCurrentVolumeButtonAndInfo();
+
+	// Only a reset is sure to repaint the list
+	if (modelReset)
+		ui->_list->logTimeToNextPaint(fillStart);
 }
 
-void CPanelWidget::showContextMenuForItems(QPoint pos)
+void CPanelWidget::endOldFrameHold()
 {
-	const auto selection = selectedItemsHashes(true);
-	std::vector<std::wstring> paths;
-	if (selection.empty())
-		paths.push_back(_controller->panel(_panelPosition).currentDirPathNative().toStdWString());
-	else
-	{
-		for (size_t i = 0; i < selection.size(); ++i)
-		{
-			if (!_controller->itemByHash(_panelPosition, selection[i]).isCdUp() || selection.size() == 1)
-			{
-				QString selectedItemPath = _controller->itemPath(_panelPosition, selection[i]);
-				paths.push_back(selectedItemPath.toStdWString());
-			}
-			else if (!selection.empty())
-			{
-				// This is a cdup element ([..]), and we should remove selection from it
-				_selectionModel->select(indexByHash(selection[i]), QItemSelectionModel::Clear | QItemSelectionModel::Rows);
-			}
-		}
-	}
-
-	pos *= ui->_list->devicePixelRatioF();
-	OsShell::openShellContextMenuForObjects(paths, pos.x(), pos.y(), reinterpret_cast<void*>(winId()));
-}
-
-void CPanelWidget::showContextMenuForDisk(QPoint pos)
-{
-#ifdef _WIN32
-	const auto* button = dynamic_cast<const QPushButton*>(sender());
-	if (!button)
+	_oldFrameHoldTimer->stop();
+	if (updatesEnabled())
 		return;
 
-	pos = button->mapToGlobal(pos) * button->devicePixelRatioF(); // These coordinates ar egoing directly into the system API so need to account for scaling that Qt tries to abstract away.
-	const uint64_t diskId = button->property("id").toULongLong();
-	const auto volumeInfo = _controller->volumeInfoById(diskId);
-	assert_and_return_r(volumeInfo, );
-	std::vector<std::wstring> diskPath(1, volumeInfo->rootObjectInfo.fullAbsolutePath().toStdWString());
-	OsShell::openShellContextMenuForObjects(diskPath, pos.x(), pos.y(), reinterpret_cast<HWND>(winId()));
-#else
-	Q_UNUSED(pos);
-#endif
+	setUpdatesEnabled(true);
+	updateFrame();
+}
+
+void CPanelWidget::showBackgroundProgress()
+{
+	const CPanel& panel = _controller->panel(_panelPosition);
+	// Only while the list holds no listing: a refresh of a shown flattened listing counts its files too
+	const std::optional<size_t> filesFound = activeTab().navigationId ? std::nullopt : panel.filesFoundByPendingFlattenedListing();
+	if (filesFound)
+	{
+		_flattenedListingProgressNotice->showMessage(tr("Collecting files: %1 found").arg(QLocale{}.toString((qulonglong)*filesFound)),
+			ui->_list->viewport()->geometry(), CFadingNotice::Duration::UntilHidden);
+	}
+	else
+		_flattenedListingProgressNotice->hide();
+
+	const std::optional<std::vector<std::pair<qulonglong, uint64_t>>> dirSizes = panel.dirSizesBeingCalculated();
+	_model->setProvisionalDirSizes(dirSizes.value_or(std::vector<std::pair<qulonglong, uint64_t>>{}));
+	if (!filesFound && !dirSizes)
+		_progressPollTimer->stop();
+	else if (!_progressPollTimer->isActive())
+		_progressPollTimer->start();
+}
+
+void CPanelWidget::showContextMenuForItems()
+{
+	const CPanel& panel = _controller->panel(_panelPosition);
+	const bool verbRan = FileContextMenu::showForItems(panel.selectedItems(), panel.currentDirPathNative(), this, [this](const QString& folderPath) {
+		_controller->setPath(_panelPosition, folderPath, refreshCauseForwardNavigation);
+	});
+	if (verbRan)
+		_controller->refreshUnwatchedViews();
+}
+
+void CPanelWidget::calculateEachFolderSize()
+{
+	_controller->displayEachDirSize(_panelPosition);
+	showBackgroundProgress();
 }
 
 void CPanelWidget::onSpacePressed()
 {
-	const QModelIndex itemIndex = _selectionModel->currentIndex();
-	if (itemIndex.isValid())
+	if (const QModelIndex itemIndex = _selectionModel->currentIndex(); itemIndex.isValid())
 	{
-		_selectionModel->select(itemIndex, QItemSelectionModel::Toggle | QItemSelectionModel::Rows);
-		_controller->displayDirSize(_panelPosition, hashBySortModelIndex(itemIndex));
+		_controller->displayDirSize(_panelPosition, _model->itemHash(itemIndex));
+		showBackgroundProgress();
 	}
+	invertCurrentItemSelection();
 }
 
 void CPanelWidget::invertCurrentItemSelection()
@@ -313,206 +882,164 @@ void CPanelWidget::invertCurrentItemSelection()
 		ui->_list->moveCursorToItem(next);
 }
 
-void CPanelWidget::driveButtonClicked()
+void CPanelWidget::selectionChanged(const QItemSelection& selected, const QItemSelection& deselected)
 {
-	if (!sender())
+	if (_applyingCoreSelection)
 		return;
 
-	const auto id = sender()->property("id").toULongLong();
-	if (const auto result = _controller->switchToVolume(_panelPosition, id); !result.first)
-		QMessageBox::information(this, tr("Failed to switch volume"), tr("The volume %1 is inaccessible (locked or doesn't exist).").arg(result.second));
-
-	ui->_list->setFocus();
-}
-
-void CPanelWidget::selectionChanged(const QItemSelection& selected, const QItemSelection& /*deselected*/)
-{
 	// This doesn't let the user select the [..] item
-
-	const QString cdUpPath = CFileSystemObject(currentDirPathNative()).parentDirPath();
-	for (auto&& indexRange: selected)
+	for (const QItemSelectionRange& range : selected)
 	{
-		auto indexList = indexRange.indexes();
-		for (const auto& index: indexList)
+		for (int row = range.top(); row <= range.bottom(); ++row)
 		{
-			const auto hash = hashBySortModelIndex(index);
-			if (_controller->itemByHash(_panelPosition, hash).fullAbsolutePath() == cdUpPath)
+			if (_model->rowAt(row).isCdUp())
 			{
-				auto cdUpIndex = indexByHash(hash);
-				assert_r(cdUpIndex.isValid());
-				_selectionModel->select(cdUpIndex, QItemSelectionModel::Deselect | QItemSelectionModel::Rows);
+				_selectionModel->select(_model->index(row, 0), QItemSelectionModel::Deselect | QItemSelectionModel::Rows);
 				break;
 			}
 		}
 	}
 
-	const auto selection = selectedItemsHashes();
-	// Updating the selection summary label
-	updateInfoLabel(selection);
+	const auto itemHashes = [this](const QItemSelection& selection) {
+		std::vector<qulonglong> hashes;
+		for (const QItemSelectionRange& range : selection)
+		{
+			for (int row = range.top(); row <= range.bottom(); ++row)
+				hashes.push_back(_model->rowAt(row).hash());
+		}
+		return hashes;
+	};
 
-	// Notify the controller of the new selection
-	CPluginEngine::get().selectionChanged(_panelPosition, selection);
+	CPanel& panel = _controller->panel(_panelPosition);
+	panel.setItemsSelected(itemHashes(deselected), false);
+	panel.setItemsSelected(itemHashes(selected), true);
+	updateInfoLabel();
+}
+
+void CPanelWidget::applyCoreSelection()
+{
+	std::vector<int> rows = _model->rowsOf(_controller->panel(_panelPosition).selectedItemHashes());
+	std::erase(rows, -1);
+
+	// Runs of adjacent rows as single ranges: a large selection is usually a few runs
+	std::ranges::sort(rows);
+	QItemSelection selection;
+	for (size_t runBegin = 0, numRows = rows.size(); runBegin < numRows;)
+	{
+		size_t runEnd = runBegin + 1;
+		while (runEnd < numRows && rows[runEnd] == rows[runEnd - 1] + 1)
+			++runEnd;
+
+		selection.select(_model->index(rows[runBegin], 0), _model->index(rows[runEnd - 1], 0));
+		runBegin = runEnd;
+	}
+
+	{
+		const QScopedValueRollback guard{ _applyingCoreSelection, true };
+		CTimeElapsed timer{ true };
+		_selectionModel->select(selection, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+		if (const auto elapsedMs = timer.elapsed(); elapsedMs >= 100)
+			qInfo() << "_selectionModel->select took" << elapsedMs << "ms for" << rows.size() << "items";
+	}
+
+	updateInfoLabel();
 }
 
 void CPanelWidget::currentItemChanged(const QModelIndex& current, const QModelIndex& /*previous*/)
 {
-	const qulonglong hash = current.isValid() ? hashBySortModelIndex(current) : 0;
-	_controller->setCursorPositionForCurrentFolder(_panelPosition, hash, false);
+	if (_refillingList)
+		return;
 
+	// Any cursor move other than a refill's overrides the target
+	activeTab().cursorTargetHash = 0;
+	recordCurrentItem(current);
+}
+
+void CPanelWidget::recordCurrentItem(const QModelIndex& current)
+{
+	// An invalid index means the view has no contents to put the cursor on, not that the user moved it off every item.
+	// Recording it would erase the folder's remembered current item, including the one a pending navigation just set.
+	if (!current.isValid())
+		return;
+
+	const qulonglong hash = _model->itemHash(current);
+	_controller->setCurrentItemHashForCurrentFolder(_panelPosition, hash, false);
+
+	// Every refill re-places the cursor, usually on the same item
+	if (hash == _lastSignalledCurrentItemHash)
+		return;
+
+	_lastSignalledCurrentItemHash = hash;
 	emit currentItemChangedSignal(_panelPosition, hash);
 }
 
-void CPanelWidget::setCursorToItem(const QString& folder, qulonglong currentItemHash)
+void CPanelWidget::onCurrentItemChanged(Panel p, qulonglong tabId, const QString& folder, qulonglong currentItemHash)
 {
+	if (!displaysTab(p, tabId))
+		return;
+
 	if (ui->_list->editingInProgress())
 		return; // Can't move cursor while editing is in progress, it crashes inside Qt
 
+	// Queued, so the tab may have navigated away from the folder this item belongs to
 	if (_controller->panel(_panelPosition).currentDirObject().fullAbsolutePath() != folder)
 		return;
 
-	const auto newCurrentIndex = indexByHash(currentItemHash);
-	if(newCurrentIndex.isValid())
-		_selectionModel->setCurrentIndex(newCurrentIndex, QItemSelectionModel::Current | QItemSelectionModel::Rows);
+	// The item is often not listed yet: fillFromList() then places the cursor once it is
+	activeTab().cursorTargetHash = currentItemHash;
+	if (const QModelIndex cursorTarget = takeListedCursorTarget(); cursorTarget.isValid())
+		ui->_list->moveCursorToItem(cursorTarget);
 }
 
-void CPanelWidget::renameItem(qulonglong hash, QString newName)
+void CPanelWidget::renameItem(const qulonglong hash, const QString& newName)
 {
-	CFileSystemObject item = _controller->itemByHash(_panelPosition, hash);
+	const CFileSystemObject item = _controller->itemByHash(_panelPosition, hash);
 	if (item.isCdUp())
 		return;
 
-	const auto parentPath = item.parentDirPath();
-	assert_r(parentPath.endsWith('/'));
-	newName = FileSystemHelpers::trimUnsupportedSymbols(newName);
+	auto* mainWindow = CMainWindow::get();
+	assert_and_return_r(mainWindow, );
+	mainWindow->closeViewedFilesWithin({ item.fullAbsolutePath() });
 
-	CFileManipulator itemManipulator(item);
-	auto result = itemManipulator.moveAtomically(parentPath, newName);
-
-	if (result == FileOperationResultCode::TargetAlreadyExists)
+	auto result = _controller->renameItem(_panelPosition, hash, newName, InlineRenameReplacement::Ask);
+	if (result.status == InlineRenameStatus::ReplacementRequired)
 	{
-		if (item.isDir())
-			QMessageBox::information(this, tr("Item already exists"), tr("The folder %1 already exists.").arg(newName));
-		else if (item.isFile())
-		{
-			// Fix for https://github.com/VioletGiraffe/file-commander/issues/123
-			if (QMessageBox::question(
-					this,
-					tr("Item already exists"),
-					tr("The file %1 already exists, do you want to overwrite it?").arg(newName),
-					QMessageBox::Yes | QMessageBox::No,
-					QMessageBox::Yes
-				)
-				== QMessageBox::Yes)
-			{
-				result = itemManipulator.moveAtomically(parentPath, newName, OverwriteExistingFile{ true });
-			}
-		}
+		// Fix for https://github.com/VioletGiraffe/file-commander/issues/123
+		const UserMessage question = inlineRenameReplacementQuestion(result, newName);
+		if (QMessageBox::question(this, question.title, question.text, QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) != QMessageBox::Yes)
+			return;
 
+		result = _controller->renameItem(_panelPosition, hash, newName, InlineRenameReplacement::Replace);
 	}
 
-	if (result == FileOperationResultCode::Ok)
-	{
-		// This is required for the UI to know to move the cursor to the renamed item
-		_controller->setCursorPositionForCurrentFolder(_panelPosition, CFileSystemObject(parentPath + newName).hash());
-	}
-	else
-	{
-		QString errorMessage = tr("Failed to rename %1 to %2").arg(item.fullName(), newName);
-		if (!itemManipulator.lastErrorMessage().isEmpty())
-			errorMessage.append(":\n" % itemManipulator.lastErrorMessage() % '.');
-
-		QMessageBox::critical(this, tr("Renaming failed"), errorMessage);
-	}
+	if (const auto message = inlineRenameMessage(result, item.fullName().toString(), newName))
+		showUserMessage(this, *message);
 }
 
 void CPanelWidget::toRoot()
 {
-	if (!_currentVoumePath.isEmpty())
-		_controller->setPath(_panelPosition, _currentVoumePath, refreshCauseOther);
+	if (const auto currentVolume = _controller->currentVolumeInfo(_panelPosition))
+		_controller->setPath(_panelPosition, currentVolume->rootObjectInfo.fullAbsolutePath(), refreshCauseOther);
 }
 
-void CPanelWidget::showFavoriteLocationsMenu(QPoint pos)
+void CPanelWidget::showFavoriteLocationsPopup(const QPoint globalPos)
 {
-	QMenu menu;
-	std::function<void(QMenu *, std::vector<CLocationsCollection>&)> createMenus = [this, &createMenus](QMenu * parentMenu, std::vector<CLocationsCollection>& locations)
+	// Toggles: a popup that exists, shown or already closed and awaiting deletion, is closed and none opens
+	if (_favoritesPopup)
 	{
-		for (auto& item: locations)
-		{
-			if (item.subLocations.empty() && !item.absolutePath.isEmpty())
-			{
-				QAction * action = parentMenu->addAction(item.displayName);
-				const QString& path = toPosixSeparators(item.absolutePath);
-				if (CFileSystemObject(path) == CFileSystemObject(currentDirPathNative()))
-				{
-					action->setCheckable(true);
-					action->setChecked(true);
-				}
+		_favoritesPopup->close();
+		return;
+	}
 
-				assert_r(connect(action, &QAction::triggered, this, [this, path](){
-					_controller->setPath(_panelPosition, path, refreshCauseOther);
-				}));
-			}
-			else
-			{
-				QMenu * subMenu = parentMenu->addMenu(item.displayName);
-				createMenus(subMenu, item.subLocations);
-			}
-		}
-
-		if (!locations.empty())
-			parentMenu->addSeparator();
-
-		QAction * addFolderAction = parentMenu->addAction(tr("Add current folder here..."));
-		assert_r(QObject::connect(addFolderAction, &QAction::triggered, this, [this, &locations](){
-			const QString path = currentDirPathNative();
-			const QString displayName = CFileSystemObject(path).name();
-			const QString name = QInputDialog::getText(this, tr("Enter the name"), tr("Enter the name to store the current location under"), QLineEdit::Normal, displayName.isEmpty() ? path : displayName);
-			if (!name.isEmpty() && !path.isEmpty())
-			{
-				if (std::find_if(locations.cbegin(), locations.cend(), [&path](const CLocationsCollection& entry){return entry.absolutePath == path;}) != locations.cend())
-				{
-					QMessageBox::information(dynamic_cast<QWidget*>(parent()), tr("Similar item already exists"), tr("This item already exists here (possibly under a different name)."), QMessageBox::Cancel);
-					return;
-				}
-				else if (std::find_if(locations.cbegin(), locations.cend(), [&name](const CLocationsCollection& entry){return entry.displayName == name;}) != locations.cend())
-				{
-					QMessageBox::information(dynamic_cast<QWidget*>(parent()), tr("Similar item already exists"), tr("And item with the same name already exists here (possibly pointing to a different location)."), QMessageBox::Cancel);
-					return;
-				}
-
-				_controller->favoriteLocations().addItem(locations, name, currentDirPathNative());
-			}
-		}));
-
-		QAction * addCategoryAction = parentMenu->addAction(tr("Add a new subcategory..."));
-		assert_r(QObject::connect(addCategoryAction, &QAction::triggered, this, [this, &locations, parentMenu](){
-			const QString name = QInputDialog::getText(this, tr("Enter the name"), tr("Enter the name for the new subcategory"));
-			if (!name.isEmpty())
-			{
-				if (std::find_if(locations.cbegin(), locations.cend(), [&name](const CLocationsCollection& entry){return entry.displayName == name;}) != locations.cend())
-				{
-					QMessageBox::information(dynamic_cast<QWidget*>(parent()), tr("Similar item already exists"), tr("An item with the same name already exists here (possibly pointing to a different location)."), QMessageBox::Cancel);
-					return;
-				}
-
-				parentMenu->addMenu(name);
-				_controller->favoriteLocations().addItem(locations, name);
-			}
-		}));
-	};
-
-	createMenus(&menu, _controller->favoriteLocations().locations());
-	menu.addSeparator();
-	QAction * edit = menu.addAction(tr("Edit..."));
-	assert_r(connect(edit, &QAction::triggered, this, &CPanelWidget::showFavoriteLocationsEditor));
-	const QAction* action = menu.exec(pos);
-	if (action) // Something was selected
+	const QString currentFolder = _controller->panel(_panelPosition).currentDirPathPosix();
+	const auto goTo = [this](const QString& path, const bool inOtherPanel) {
+		_controller->setPath(inOtherPanel ? CController::otherPanelPosition(_panelPosition) : _panelPosition, path, refreshCauseOther);
 		setFocusToFileList(); // #84
-}
+	};
+	const auto manage = [this, currentFolder] { CFavoriteLocationsEditor(this, currentFolder).exec(); };
 
-void CPanelWidget::showFavoriteLocationsEditor()
-{
-	CFavoriteLocationsEditor(this).exec();
+	_favoritesPopup = new CFavoriteLocationsPopup(_controller->favoriteLocations(), currentFolder, goTo, manage, this);
+	_favoritesPopup->popUp(globalPos);
 }
 
 void CPanelWidget::fileListViewKeyPressed(const QString& /*keyText*/, int key, Qt::KeyboardModifiers /*modifiers*/)
@@ -526,295 +1053,257 @@ void CPanelWidget::fileListViewKeyPressed(const QString& /*keyText*/, int key, Q
 
 void CPanelWidget::showFilterEditor()
 {
-	_filterDialog->showAt(QPoint{ 0, ui->_list->height() });
+	_filterDialog->showForEditing();
 	filterTextEdited(_filterDialog->text());
 }
 
 void CPanelWidget::filterTextEdited(const QString& filterText)
 {
-	if (_sortModel->rowCount() < 1000)
-		_sortModel->setFilterWildcard(filterText);
+	// The core deselects what the filter hides; the view follows when the selection is copied from the core
+	CPanel& panel = _controller->panel(_panelPosition);
+	panel.setNameFilter(filterText);
+	_model->setNameFilter(filterText);
+	applyCoreSelection();
+
+	// Hiding the cursor's row drops the view's cursor, but not the core's current item: the cursor returns once the item shows again
+	if (!_selectionModel->currentIndex().isValid())
+	{
+		if (const QModelIndex current = _model->indexByHash(panel.currentItem().hash()); current.isValid())
+			ui->_list->moveCursorToItem(current);
+	}
 }
 
 void CPanelWidget::filterTextConfirmed(const QString& filterText)
 {
-	_sortModel->setFilterWildcard(filterText);
-	raise();
+	filterTextEdited(filterText);
 	ui->_list->setFocus();
 }
 
 void CPanelWidget::copySelectionToClipboard() const
 {
-#ifndef _WIN32
-	const QModelIndexList selection(_selectionModel->selectedRows());
-	QModelIndexList mappedIndexes;
-	for (const auto& index: selection)
-		mappedIndexes.push_back(_sortModel->mapToSource(index));
-
-	if (mappedIndexes.empty())
-	{
-		auto currentIndex = _selectionModel->currentIndex();
-		if (currentIndex.isValid())
-			mappedIndexes.push_back(_sortModel->mapToSource(currentIndex));
-	}
-
-	QClipboard * clipBoard = QApplication::clipboard();
-	if (clipBoard)
-	{
-		QMimeData * data = _model->mimeData(mappedIndexes);
-		if (data)
-			data->setProperty("cut", false);
-		clipBoard->setMimeData(data);
-	}
-#else
-	const auto hashes = selectedItemsHashes();
-	std::vector<std::wstring> paths;
-	paths.reserve(hashes.size());
-	for (auto hash: hashes)
-		paths.emplace_back(_controller->itemByHash(_panelPosition, hash).fullAbsolutePath().toStdWString());
-
-	OsShell::copyObjectsToClipboard(paths, reinterpret_cast<void*>(winId()));
-#endif
+	putSelectionOnClipboard(false);
 }
 
 void CPanelWidget::cutSelectionToClipboard() const
 {
-#ifndef _WIN32
-	const QModelIndexList selection(_selectionModel->selectedRows());
-	QModelIndexList mappedIndexes;
-	for (const auto& index: selection)
-		mappedIndexes.push_back(_sortModel->mapToSource(index));
+	putSelectionOnClipboard(true);
+}
 
-	if (mappedIndexes.empty())
-	{
-		auto currentIndex = _selectionModel->currentIndex();
-		if (currentIndex.isValid())
-			mappedIndexes.push_back(_sortModel->mapToSource(currentIndex));
-	}
+void CPanelWidget::putSelectionOnClipboard(bool cut) const
+{
+	const std::vector<CFileSystemObject> items = _controller->panel(_panelPosition).selectedItemsOrCurrentItem();
+	if (items.empty())
+		return; // Leaves the clipboard as it was
 
-	QClipboard * clipBoard = QApplication::clipboard();
-	if (clipBoard)
-	{
-		QMimeData * data = _model->mimeData(mappedIndexes);
-		if (data)
-			data->setProperty("cut", true);
-		clipBoard->setMimeData(data);
-	}
-#else
-	std::vector<std::wstring> paths;
-	auto hashes = selectedItemsHashes();
-	paths.reserve(hashes.size());
-	for (auto hash: hashes)
-		paths.emplace_back(_controller->itemByHash(_panelPosition, hash).fullAbsolutePath().toStdWString());
-
-	OsShell::cutObjectsToClipboard(paths, reinterpret_cast<void*>(winId()));
-#endif
+	putFilesOnClipboard(items, cut);
 }
 
 void CPanelWidget::pasteSelectionFromClipboard(bool specialPaste)
 {
-	QClipboard * clipBoard = QApplication::clipboard();
+	const QMimeData* clipboardData = QApplication::clipboard()->mimeData();
+	if (!clipboardData)
+		return;
+
 	// If the clipboard contains an image (not a file), paste it into a file
-	if (clipBoard && clipBoard->mimeData()->hasImage())
+	if (clipboardData->hasImage())
 	{
-		QImage image = qvariant_cast<QImage>(clipBoard->mimeData()->imageData());
-		assert_r(pasteImage(image, specialPaste));
+		if (const auto message = saveImageAsNewFile(qvariant_cast<QImage>(clipboardData->imageData()), currentDirPathNative(), specialPaste))
+			showUserMessage(this, *message);
+		else
+			_controller->refreshUnwatchedViews();
 		return;
 	}
 
 #ifndef _WIN32
-	if (clipBoard)
-	{
-		const QMimeData * data = clipBoard->mimeData();
-		_model->dropMimeData(clipBoard->mimeData(), (data && data->property("cut").toBool()) ? Qt::MoveAction : Qt::CopyAction, 0, 0, QModelIndex());
-	}
+	dropUrls(clipboardData->urls(), clipboardFilesDropAction(*clipboardData), {});
 #else
-	auto* hwnd = reinterpret_cast<void*>(winId());
-	const auto currentDirWString = currentDirPathNative().toStdWString();
-	_controller->execOnWorkerThread([hwnd, currentDirWString]() {
-		OsShell::pasteFilesAndFoldersFromClipboard(currentDirWString, hwnd);
+	auto* hwnd = WidgetUtils::nativeOwnerWinId(this);
+	_shellOperations->run([hwnd, folder = currentDirPathNative(), shellOperations = _shellOperations, controller = _controller] {
+		if (!pasteFromClipboardWithShell(folder, hwnd))
+			log_unconditional_r("The shell's Paste failed in " + folder.toStdString());
+
+		// The runner outlives its operations
+		QMetaObject::invokeMethod(shellOperations, [controller] { controller->refreshUnwatchedViews(); }, Qt::QueuedConnection);
 	});
 #endif
 }
 
-void CPanelWidget::pathFromHistoryActivated(QString path)
+void CPanelWidget::goToEnteredPath(const QString& path)
 {
-	path.remove('\"');
-
-	const CFileSystemObject processedPath(path); // Needed for expanding environment variables in the path
 	ui->_list->setFocus();
-	if (_controller->setPath(_panelPosition, processedPath.fullAbsolutePath(), refreshCauseOther) == FileOperationResultCode::DirNotAccessible)
-		QMessageBox::information(this, tr("Failed to set the path"), tr("The path %1 is inaccessible (locked or doesn't exist). Setting the closest accessible path instead.").arg(path));
+	if (const auto message = _controller->goToTypedPath(_panelPosition, path))
+		showUserMessage(this, *message);
 }
 
 void CPanelWidget::fillHistory()
 {
-	const auto& history = _controller->panel(_panelPosition).history();
-	if (history.empty())
+	const std::vector<QString> folders = _controller->recentFolders(_panelPosition);
+	if (folders.empty())
 		return;
 
-	ui->_pathNavigator->clear();
-
 	QStringList items;
-	items.reserve((QStringList::size_type)history.size());
-	for (auto it = history.rbegin(); it != history.rend(); ++it)
-		items.push_back(toNativeSeparators(it->endsWith('/') ? *it : (*it) + '/'));
+	items.reserve((qsizetype)folders.size());
+	for (const QString& folder : folders)
+		items.push_back(toNativeSeparators(withTrailingSeparator(folder)));
 
-	ui->_pathNavigator->addItems(items);
-	ui->_pathNavigator->setCurrentIndex(static_cast<int>(history.size() - 1 - history.currentIndex()));
+	// The active tab's current directory might not be in the list yet (e.g. a deferred save hasn't
+	// caught up) -- prepend it so it's still shown/highlighted correctly instead of defaulting to some
+	// unrelated entry.
+	const QString currentDir = _controller->panel(_panelPosition).currentDirPathPosix();
+	const QString currentDirDisplay = toNativeSeparators(withTrailingSeparator(currentDir));
+	qsizetype currentDirRow = items.indexOf(currentDirDisplay);
+	if (currentDirRow < 0)
+	{
+		items.push_front(currentDirDisplay);
+		currentDirRow = 0;
+	}
+
+	ui->_breadcrumbBar->setHistory(items, (int)currentDirRow);
 }
 
-void CPanelWidget::updateInfoLabel(const std::vector<qulonglong>& selection)
+void CPanelWidget::fillFolderMenu(QMenu* menu, const QString& folderPath)
 {
-	uint64_t numFilesSelected = 0;
-	uint64_t numFoldersSelected = 0;
-	uint64_t totalSize = 0;
-	uint64_t sizeSelected = 0;
-	uint64_t totalNumFolders = 0;
-	uint64_t totalNumFiles = 0;
+	static constexpr size_t maxVisitedItems = 25, maxSubfolderItems = 20;
 
-	for (const auto& item: _controller->panel(_panelPosition).list())
+	const auto addFolderItem = [this, menu](const QString& text, const QString& path) {
+		QAction* const action = menu->addAction(text);
+		assert_r(connect(action, &QAction::triggered, this, [this, path] {
+			ui->_list->setFocus();
+			_controller->setPath(_panelPosition, path, refreshCauseOther);
+		}));
+	};
+
+	// The subfolders on the way to visited folders, in the order of the path editor's history
+	std::unordered_set<QString> seen;
+	for (const QString& visited : _controller->recentFolders(_panelPosition))
 	{
-		const CFileSystemObject& object = item.second;
-		if (object.isCdUp())
+		if (seen.size() >= maxVisitedItems)
+			break;
+
+		const QString path = withTrailingSeparator(visited);
+		if (path.size() <= folderPath.size() || !path.startsWith(folderPath))
 			continue;
 
-		if (object.isFile())
-			++totalNumFiles;
-		else if (object.isDir())
-			++totalNumFolders;
-
-		totalSize += object.size();
+		const qsizetype nameEnd = path.indexOf('/', folderPath.size()); // found: the path ends with '/'
+		if (QString subfolderPath = path.left(nameEnd + 1); seen.insert(subfolderPath).second)
+			addFolderItem(path.sliced(folderPath.size(), nameEnd - folderPath.size()), subfolderPath);
 	}
 
-	for (const auto selectedItem: selection)
+	// Listed on the UI thread: an ancestor of a folder just listed is unlikely to stall
+	const auto entries = listDirectoryWithDetails(folderPath);
+	if (!entries)
+		return;
+
+	// A subfolder the visited section already has is left out
+	const bool showHiddenFiles = _controller->showHiddenFiles();
+	std::vector<QString> subfolderNames;
+	for (const auto& entry : *entries)
 	{
-		const CFileSystemObject object = _controller->itemByHash(_panelPosition, selectedItem);
-		if (object.isCdUp())
-			continue;
-
-		if (object.isFile())
-			++numFilesSelected;
-		else if (object.isDir())
-			++numFoldersSelected;
-
-		sizeSelected += object.size();
+		const CFileSystemObject object{ folderPath, entry };
+		if (object.isDir() && (showHiddenFiles || !object.isHidden()) && !seen.contains(object.fullAbsolutePath()))
+			subfolderNames.push_back(object.fullName().toString());
 	}
 
-	ui->_infoLabel->setText(tr("%1/%2 files, %3/%4 folders selected (%5 / %6)").arg(numFilesSelected).arg(totalNumFiles).
-		arg(numFoldersSelected).arg(totalNumFolders).
-		arg(fileSizeToString(sizeSelected), fileSizeToString(totalSize)));
+	if (subfolderNames.empty())
+		return;
+
+	const size_t shownCount = std::min(subfolderNames.size(), maxSubfolderItems);
+	std::ranges::partial_sort(subfolderNames, subfolderNames.begin() + (ptrdiff_t)shownCount, NaturalSort::lessCaseInsensitive);
+
+	if (!menu->isEmpty())
+		menu->addSeparator();
+	for (size_t i = 0; i < shownCount; ++i)
+		addFolderItem(subfolderNames[i], folderPath + subfolderNames[i]);
+
+	if (subfolderNames.size() > shownCount)
+		menu->addAction(tr("... %1 more").arg(subfolderNames.size() - shownCount))->setEnabled(false);
+}
+
+void CPanelWidget::updateInfoLabel()
+{
+	const CPanel& panel = _controller->panel(_panelPosition);
+	const FolderContentsSummary& total = _model->contentsSummary();
+	const FolderContentsSummary selected = panel.selectionSummary();
+
+	// Coloured values make the summary rich text, with the translated words escaped
+	const QColor valueColor = appliedTheme().summaryValueColor;
+	const bool richText = valueColor.isValid();
+	const auto words = [richText](const QString& s) { return richText ? s.toHtmlEscaped() : s; };
+	const auto value = [&](const QString& s) { return richText ? QStringLiteral("<span style=\"color: %1\">%2</span>").arg(valueColor.name(), s) : s; };
+
+	QString text = words(tr("%1/%2 files, %3/%4 folders selected (%5 / %6)")).arg(
+		value(QString::number(selected.numFiles)), value(QString::number(total.numFiles)),
+		value(QString::number(selected.numFolders)), value(QString::number(total.numFolders)),
+		value(fileSizeToString(selected.size)), value(fileSizeToString(total.size)));
+	if (panel.displayMode() == CPanel::SearchResultsMode)
+		text.prepend(words(tr("Search results: ")));
+	ui->_infoLabel->setTextFormat(richText ? Qt::RichText : Qt::PlainText);
+	ui->_infoLabel->setText(text);
 }
 
 bool CPanelWidget::fileListReturnPressOrDoubleClickPerformed(const QModelIndex& item)
 {
-	assert_r(item.isValid());
-	const QModelIndex source = _sortModel->mapToSource(item);
-	const qulonglong hash = _model->itemHash(source);
-	emit itemActivated(hash, this);
+	assert_and_return_r(item.isValid(), false);
+	emit itemActivated(_model->itemHash(item), this);
 	return true; // Consuming the event
 }
 
-void CPanelWidget::volumesChanged(const std::vector<VolumeInfo>& drives, Panel p, bool drivesListOrReadinessChanged) noexcept
+void CPanelWidget::volumesChanged(const std::vector<VolumeInfo>& drives, Panel p, bool significantChange) noexcept
 {
 	if (p != _panelPosition)
 		return;
 
-	_currentVoumePath.clear();
+	if (significantChange)
+		ui->_driveButtonsWidget->setVolumes(drives);
 
-	if (!ui->_driveButtonsWidget->layout())
-	{
-#ifdef _WIN32
-		auto* flowLayout = new CFlowLayout(ui->_driveButtonsWidget, 0, 0, 0);
-#else
-		auto* flowLayout = new CFlowLayout(ui->_driveButtonsWidget, 0, 5, 5);
-#endif
-		flowLayout->setSpacing(1);
-		ui->_driveButtonsWidget->setLayout(flowLayout);
-	}
-
-	if (drivesListOrReadinessChanged)
-	{
-		// Clearing and deleting the previous buttons
-		QLayout* layout = ui->_driveButtonsWidget->layout();
-		assert_r(layout);
-		while (layout->count() > 0)
-		{
-			QLayoutItem* item = layout->takeAt(0);
-			item->widget()->deleteLater();
-			delete item;
-		}
-
-		// Creating and adding new buttons
-		for (const VolumeInfo& volume: drives)
-		{
-			if (!volume.isReady || !volume.rootObjectInfo.isValid())
-				continue;
-
-#ifdef _WIN32
-			const QString name = volume.rootObjectInfo.fullAbsolutePath().remove(QL1(":/"));
-#else
-			const QString name = volume.volumeLabel;
-#endif
-
-			assert_r(layout);
-			auto* diskButton = new(std::nothrow) QPushButton;
-			diskButton->setFocusPolicy(Qt::NoFocus);
-			diskButton->setCheckable(true);
-			diskButton->setIcon(CIconProvider::iconForFilesystemObject(volume.rootObjectInfo, false));
-			diskButton->setText(name);
-			diskButton->setFixedWidth(QFontMetrics{ diskButton->font() }.horizontalAdvance(diskButton->text()) + 5 + diskButton->iconSize().width() + 20);
-			diskButton->setProperty("id", (qulonglong)volume.id());
-			diskButton->setContextMenuPolicy(Qt::CustomContextMenu);
-			assert_r(connect(diskButton, &QPushButton::clicked, this, &CPanelWidget::driveButtonClicked));
-			assert_r(connect(diskButton, &QPushButton::customContextMenuRequested, this, &CPanelWidget::showContextMenuForDisk));
-			layout->addWidget(diskButton);
-		}
-	}
-
-	updateCurrentVolumeButtonAndInfoLabel();
+	updateCurrentVolumeButtonAndInfo();
 }
 
-qulonglong CPanelWidget::hashBySortModelIndex(const QModelIndex &index) const
+void CPanelWidget::currentVolumeChanged(Panel p) noexcept
 {
-	if (!index.isValid())
-		return 0;
+	if (p != _panelPosition)
+		return;
 
-	const auto sourceIndex = _sortModel->mapToSource(index);
-	const auto hash =_model->itemHash(sourceIndex); // Could only be 0 if some kind of desync occurred between the UI view and the internal data of the model
-	assert_debug_only(hash != 0);
-	return hash;
+	updateCurrentVolumeButtonAndInfo();
 }
 
-QModelIndex CPanelWidget::indexByHash(const qulonglong hash, bool logFailures) const
+bool CPanelWidget::dropUrls(const QList<QUrl>& urls, Qt::DropAction action, const QString& destinationPath)
 {
-	if (hash == 0)
-		return {};
+	if (action != Qt::CopyAction && action != Qt::MoveAction)
+		return false;
 
-	for(int row = 0, numRows = _sortModel->rowCount(); row < numRows; ++row)
+	std::vector<CFileSystemObject> objects;
+	for (const QUrl& url : urls)
 	{
-		const auto index = _sortModel->index(row, 0);
-		if (hashBySortModelIndex(index) == hash)
-			return index;
+		if (url.isLocalFile())
+			objects.emplace_back(url.toLocalFile());
 	}
 
-	if (logFailures)
-		qInfo() << "Failed to find hash" << hash << "in" << currentDirPathNative();
+	if (objects.empty())
+		return false;
 
-	return {};
+	CFileSystemObject destination{ destinationPath.isEmpty() ? currentDirPathNative() : destinationPath };
+	if (destination.isFile())
+		destination = CFileSystemObject(destination.parentDirPath());
+	assert_and_return_r(destination.exists() && destination.isDir(), false);
+
+	auto* mainWindow = CMainWindow::get();
+	assert_and_return_r(mainWindow, false);
+
+	return mainWindow->launchFileTransfer(action == Qt::MoveAction ? TransferKind::Move : TransferKind::Copy, std::move(objects), destination.fullAbsolutePath());
 }
 
 bool CPanelWidget::eventFilter(QObject * object, QEvent * e)
 {
 	if (object == ui->_list && e->type() == QEvent::ContextMenu)
 	{
-		showContextMenuForItems(QCursor::pos()); // QCursor::pos() returns global pos
+		showContextMenuForItems();
 		return true;
 	}
 	else if(object == ui->_list->viewport() && e->type() == QEvent::Wheel)
 	{
-		auto* wEvent = static_cast<QWheelEvent*>(e);
-		if (wEvent && wEvent->modifiers() == Qt::ShiftModifier)
+		const auto* wEvent = static_cast<QWheelEvent*>(e);
+		if (wEvent->modifiers() == Qt::ShiftModifier)
 		{
 			if (wEvent->angleDelta().y() > 0)
 				_controller->navigateBack(_panelPosition);
@@ -823,23 +1312,104 @@ bool CPanelWidget::eventFilter(QObject * object, QEvent * e)
 			return true;
 		}
 	}
-	else if (object == ui->_pathNavigator && e->type() == QEvent::KeyPress)
+	else if (object == ui->_list->viewport() && e->type() == QEvent::ToolTip)
 	{
-		auto* keyEvent = static_cast<QKeyEvent*>(e);
-		if (keyEvent->key() == Qt::Key_Escape)
+		// Not the model's ToolTipRole: the model stays independent of the OS shell
+		const auto* helpEvent = static_cast<QHelpEvent*>(e);
+		const QModelIndex index = ui->_list->indexAt(helpEvent->pos());
+		if (!index.isValid())
 		{
-			ui->_pathNavigator->resetToLastSelected(false);
-			ui->_list->setFocus();
+			QToolTip::hideText();
+			return true;
+		}
+
+		const CFileSystemObject& row = _model->rowAt(index);
+		const QString toolTip = row.fullName() % "\n\n" % QString::fromStdWString(OsShell::toolTip(row.fullAbsolutePath().toStdWString()));
+		QToolTip::showText(helpEvent->globalPos(), toolTip, ui->_list->viewport(), ui->_list->visualRect(index));
+		return true;
+	}
+	else if (object == ui->_list->viewport() && e->type() == QEvent::MouseButtonPress)
+	{
+		const auto* mouseEvent = static_cast<QMouseEvent*>(e);
+		if (mouseEvent->button() == Qt::BackButton)
+		{
+			_controller->navigateBack(_panelPosition);
+			return true;
+		}
+		else if (mouseEvent->button() == Qt::ForwardButton)
+		{
+			_controller->navigateForward(_panelPosition);
+			return true;
 		}
 	}
+	else if (object == ui->_tabBar && e->type() == QEvent::ToolTip)
+	{
+		// Composed on demand: the active tab's folder changes under it
+		const auto* helpEvent = static_cast<QHelpEvent*>(e);
+		const int index = ui->_tabBar->tabAt(helpEvent->pos());
+		if (index >= 0)
+			QToolTip::showText(helpEvent->globalPos(), tabToolTipText(index), ui->_tabBar);
+		else
+			QToolTip::hideText();
+		return true;
+	}
+	else if (object == ui->_tabBar && (e->type() == QEvent::Resize || e->type() == QEvent::Move))
+		updateFrame();
 
 	return QWidget::eventFilter(object, e);
 }
 
-void CPanelWidget::onPanelContentsChanged(Panel p , FileListRefreshCause operation)
+void CPanelWidget::onPanelContentsChanged(Panel p, qulonglong tabId, FileListRefreshCause operation, const PanelContentsChange& change)
 {
-	if (p == _panelPosition)
-		fillFromPanel(_controller->panel(_panelPosition), operation);
+	if (!displaysTab(p, tabId))
+		return;
+
+	fillFromPanel(operation, change);
+	updateTabText(_activeTab);
+}
+
+void CPanelWidget::onPanelContentsInvalidated(Panel p, qulonglong tabId)
+{
+	if (!displaysTab(p, tabId))
+		return;
+
+	// The old frame stays up briefly: a listing that arrives by then replaces it with no blank frame between them
+	setUpdatesEnabled(false);
+	if (!_oldFrameHoldTimer->isActive())
+		_oldFrameHoldTimer->start();
+
+	// Display only - see PanelContentsChangedListener.
+	// The tab is already at the new folder: its name does not wait for the listing.
+	_model->setRows({}, {});
+	PanelTab& tab = activeTab();
+	tab.navigationId.reset();
+	tab.cursorTargetHash = 0;
+	updateInfoLabel();
+	updateTabText(_activeTab);
+
+	// The notice of a view this one replaces must not show over it; a new one appears after the timer's interval
+	_flattenedListingProgressNotice->hide();
+	if (_controller->panel(_panelPosition).filesFoundByPendingFlattenedListing())
+		_progressPollTimer->start();
+}
+
+// Only the tab on screen can repaint; switching to another re-attaches the shared view, which refetches every row.
+void CPanelWidget::onIconsChanged(const std::vector<qulonglong>& objectHashes)
+{
+	if (_model)
+		_model->onIconsChanged(objectHashes);
+}
+
+void CPanelWidget::onAllIconsChanged()
+{
+	if (_model)
+		_model->onAllIconsChanged();
+}
+
+// Every tab of this side notifies us, but only one of them is on screen.
+bool CPanelWidget::displaysTab(Panel p, qulonglong tabId) const
+{
+	return p == _panelPosition && tabId == tabIdAt(_activeTab);
 }
 
 CFileListView *CPanelWidget::fileListView() const
@@ -852,94 +1422,187 @@ QAbstractItemModel * CPanelWidget::model() const
 	return _model;
 }
 
-QSortFilterProxyModel *CPanelWidget::sortModel() const
-{
-	return _sortModel;
-}
-
-std::vector<qulonglong> CPanelWidget::selectedItemsHashes(bool onlyHighlightedItems /* = false */) const
-{
-	auto selection = _selectionModel->selectedRows();
-	std::vector<qulonglong> result;
-
-	if (!selection.empty())
-	{
-		result.reserve(selection.size());
-		for (const auto& selectedItem: selection)
-		{
-			const qulonglong hash = hashBySortModelIndex(selectedItem);
-			if (!_controller->itemByHash(_panelPosition, hash).isCdUp())
-				result.push_back(hash);
-		}
-	}
-	else if (!onlyHighlightedItems)
-	{
-		auto currentIndex = _selectionModel->currentIndex();
-		if (currentIndex.isValid())
-		{
-			const auto hash = hashBySortModelIndex(currentIndex);
-			if (!_controller->itemByHash(_panelPosition, hash).isCdUp())
-				result.push_back(hash);
-		}
-	}
-
-	return result;
-}
-
 qulonglong CPanelWidget::currentItemHash() const
 {
-	const QModelIndex currentIndex = _selectionModel->currentIndex();
-	return hashBySortModelIndex(currentIndex);
+	return _model->itemHash(_selectionModel->currentIndex());
 }
 
 void CPanelWidget::invertSelection()
 {
-	ui->_list->invertSelection();
+	_controller->panel(_panelPosition).invertSelection();
+	applyCoreSelection();
+}
+
+void CPanelWidget::setItemsSelectedByPattern(const QString& patternText, const bool selected, const bool filesOnly)
+{
+	_controller->panel(_panelPosition).setItemsSelectedByPattern(patternText, selected, filesOnly);
+	applyCoreSelection();
+}
+
+void CPanelWidget::selectFilesWithExtensionOfCurrentItem()
+{
+	_controller->panel(_panelPosition).selectFilesWithExtensionOf(currentItemHash());
+	applyCoreSelection();
+}
+
+void CPanelWidget::moveCursorToFirstFile()
+{
+	const int row = _model->firstFileRow();
+	if (row >= 0)
+		ui->_list->moveCursorToItem(_model->index(row, 0));
+}
+
+void CPanelWidget::copySelectedItemsPathsToClipboard() const
+{
+	if (const QString pathLines = _controller->panel(_panelPosition).selectedOrCurrentItemPathLines(); !pathLines.isEmpty())
+		QApplication::clipboard()->setText(pathLines);
 }
 
 void CPanelWidget::onSettingsChanged()
 {
-	QFont font;
-	if (font.fromString(CSettings{}.value(KEY_INTERFACE_FILE_LIST_FONT, INTERFACE_FILE_LIST_FONT_DEFAULT).toString()))
-		ui->_list->setFont(font);
+	setFileListFontFromSettings();
+	ui->_list->setColumnSeparatorsShown(QSettings{}.value(KEY_INTERFACE_SHOW_COLUMN_SEPARATORS, INTERFACE_SHOW_COLUMN_SEPARATORS_DEFAULT).toBool());
 }
 
-void CPanelWidget::updateCurrentVolumeButtonAndInfoLabel()
+void CPanelWidget::setFileListFontFromSettings()
 {
-	const auto currentVolumeInfo = _controller->currentVolumeInfo(_panelPosition);
-	if (currentVolumeInfo)
-	{
-		_currentVoumePath = currentVolumeInfo->rootObjectInfo.fullAbsolutePath();
-		const QString volumeInfoText = tr("%1 (%2): <b>%4 free</b> of %5 total").
-									   arg(currentVolumeInfo->volumeLabel, currentVolumeInfo->fileSystemName, fileSizeToString(currentVolumeInfo->freeSize, 'M', QSL(" ")), fileSizeToString(currentVolumeInfo->volumeSize, 'M', QSL(" ")));
-		ui->_driveInfoLabel->setText(volumeInfoText);
-	}
-	else
-		ui->_driveInfoLabel->clear();
+	QFont font = fileListFont();
+	if (const std::optional<int> size = tabletModeFontPointSize())
+		font.setPointSize(*size);
+	ui->_list->setFont(font);
+}
 
-	auto* layout = ui->_driveButtonsWidget->layout();
-	for (int i = 0, n = layout->count(); i < n; ++i)
+void CPanelWidget::applyTheme()
+{
+	const Theme& theme = appliedTheme();
+	const bool flat = theme.structure == ThemeStructure::Flat;
+	assert_r(flat == (theme.panelLayout != PanelLayout::Stacked));
+
+	arrangeRows(theme.panelLayout);
+	// PathInFrame: the path field centred and as wide as its text
+	for (QSpacerItem* spacer : { ui->pathRowLeftSpacer, ui->pathRowRightSpacer })
+		spacer->changeSize(0, 0, theme.panelLayout == PanelLayout::PathInFrame ? QSizePolicy::Expanding : QSizePolicy::Fixed, QSizePolicy::Minimum);
+	ui->pathRowLayout->invalidate();
+	ui->_breadcrumbBar->applyTheme();
+	updateTabBarVisibility();
+
+	// The file list has no padding: its rows reach the panel's border. The stylesheet pads the info label.
+	// The margins are the border's width. A flat panel's top edge is behind its first row.
+	const int padding = theme.metrics.panelPadding;
+	const int border = flat ? flatFrameWidth(theme) : theme.metrics.panelBorderWidth;
+	ui->verticalLayout->setContentsMargins(border, flat ? 0 : border, border, border);
+	ui->verticalLayout->setSpacing(theme.metrics.panelRowSpacing);
+	ui->driveRowLayout->setContentsMargins(padding, flat ? 0 : padding, padding, 0);
+	ui->_driveButtonsWidget->setButtonSpacing(theme.metrics.driveButtonSpacing);
+	ui->_tabBar->setSpacing(theme.metrics.tabSpacing);
+	ui->pathRowLayout->setContentsMargins(padding, 0, padding, 0);
+	ui->tabRowLayout->setContentsMargins(padding, 0, padding, 0);
+
+	FileListLook look = theme.fileList;
+	look.cursorGlowRadius = theme.metrics.glowRadius;
+	ui->_list->setLook(look);
+	// A stylesheet change restores the font each widget had when first polished
+	setFileListFontFromSettings();
+	updateFrame();
+	// The summary's values take the theme's colour. _model is null until initPanel() shows a tab.
+	if (_model)
+		updateInfoLabel();
+}
+
+void CPanelWidget::updateFrame()
+{
+	// endOldFrameHold() calls this again: an ancestor paints the glow, and its repaint would erase a panel that is not painting
+	if (!updatesEnabled())
+		return;
+
+	update();
+	_frameGlow->refresh();
+}
+
+void CPanelWidget::arrangeRows(const PanelLayout layout)
+{
+	QBoxLayout& rows = *ui->verticalLayout;
+	QLayoutItem* const drives = ui->driveRowLayout, * const path = ui->pathRowLayout, * const tabs = ui->tabRowLayout;
+	QLayoutItem* const list = rows.itemAt(rows.indexOf(ui->_list)), * const info = rows.itemAt(rows.indexOf(ui->_infoLabel));
+	assert_and_return_r(list && info, );
+
+	using Order = std::array<QLayoutItem*, 5>;
+	const Order order = layout == PanelLayout::Stacked ? Order{ drives, path, tabs, list, info }
+		: layout == PanelLayout::PathInFrame ? Order{ path, drives, tabs, list, info }
+		: Order{ tabs, path, list, drives, info };
+
+	for (int i = 0; i < (int)order.size(); ++i)
 	{
-		auto* button = dynamic_cast<QPushButton*>(layout->itemAt(i)->widget());
-		if (!button)
+		QLayoutItem* const item = order[(size_t)i];
+		if (rows.itemAt(i) == item)
 			continue;
 
-		const auto id = button->property("id").toULongLong();
-		button->setChecked(currentVolumeInfo ? (id == currentVolumeInfo->id()) : false); // Need to clear all selection if the current volume cannot be determined
+		rows.removeItem(item);
+		// A child layout must go back through insertLayout(): removing it took it from this layout's children
+		if (QLayout* const childLayout = item->layout())
+			rows.insertLayout(i, childLayout);
+		else
+			rows.insertItem(i, item);
 	}
 }
 
-bool CPanelWidget::pasteImage(const QImage& image, bool lossyCompression)
+CPanelWidget::FlatFrame CPanelWidget::flatFrame() const
 {
-	const QString currentDirPath = currentDirPathNative();
-	assert(currentDirPath.endsWith(nativeSeparator()));
+	const Theme& theme = appliedTheme();
+	FlatFrame frame;
 
-	const QString imagePathTemplate = currentDirPath + (lossyCompression ? "%1.jpg" : "%1.png");
-	QString imagePath = imagePathTemplate.arg("clipboard");
-	for (int i = 1; QFile::exists(imagePath); ++i)
+	int top = 0;
+	if (theme.panelLayout == PanelLayout::PathInFrame)
+		top = ui->_breadcrumbBar->geometry().center().y(); // the path row's widgets cover the part of the edge behind them
+	else if (const int current = ui->_tabBar->currentIndex(); ui->_tabBar->isVisibleTo(this) && current >= 0)
 	{
-		imagePath = imagePathTemplate.arg("clipboard_" + QString::number(i));
+		const QRect strip = ui->_tabBar->geometry();
+		top = strip.bottom();
+		const QRect tab = ui->_tabBar->tabRect(current).translated(strip.topLeft());
+		(tab.bottom() == strip.bottom() ? frame.openTab : frame.closedTab) = tab;
 	}
 
-	return lossyCompression ? image.save(imagePath, "jpg", 75) : image.save(imagePath, "png");
+	frame.outerLine = QRect{ QPoint{ 0, top }, QPoint{ width() - 1, height() - 1 } };
+	return frame;
+}
+
+QPainterPath CPanelWidget::outlineOf(const FlatFrame& frame)
+{
+	QPainterPath outline;
+	outline.addPolygon(frameLine(frame.outerLine, frame.openTab, 0));
+	outline.closeSubpath();
+	if (frame.closedTab)
+		outline.addRect(QRectF{ *frame.closedTab });
+	return outline;
+}
+
+std::optional<CGlowUnderlay::Glow> CPanelWidget::frameGlow() const
+{
+	const Theme& theme = appliedTheme();
+	if (theme.structure != ThemeStructure::Flat || theme.metrics.glowRadius <= 0 || !property(activePanelProperty).toBool())
+		return {};
+
+	return CGlowUnderlay::Glow{ .shape = outlineOf(flatFrame()), .color = theme.palette.accent, .radius = theme.metrics.glowRadius };
+}
+
+void CPanelWidget::updateCurrentVolumeButtonAndInfo()
+{
+	const auto currentVolumeInfo = _controller->currentVolumeInfo(_panelPosition);
+	ui->_driveButtonsWidget->setCurrentVolume(currentVolumeInfo ? std::optional{ currentVolumeInfo->id() } : std::nullopt);
+	if (currentVolumeInfo)
+	{
+		const uint64_t volumeSize = currentVolumeInfo->volumeSize, freeSize = currentVolumeInfo->freeSize;
+		ui->_driveInfoLabel->setText(tr("%1 (%2 free)").arg(volumeSizeText(volumeSize), volumeSizeText(freeSize)));
+		ui->_driveInfoLabel->setToolTip(volumeToolTip(*currentVolumeInfo));
+
+		ui->_driveUsageBar->setSpace(volumeSize, freeSize);
+		ui->_driveUsageBar->setToolTip(volumeUsageText(*currentVolumeInfo));
+		ui->_driveUsageBar->setVisible(volumeSize > 0);
+	}
+	else
+	{
+		ui->_driveInfoLabel->clear();
+		ui->_driveInfoLabel->setToolTip({});
+		ui->_driveUsageBar->hide();
+	}
 }

@@ -4,8 +4,11 @@
 installer/windows/FileCommander.exe
 installer/windows/binaries/
 *.AppImage
+/!TestImages/
+/WCX/
 
 set_qt_paths.bat
+scripts/local-env.*
 *.exe
 
 # User-specific files
@@ -19,6 +22,7 @@ ClassDiagram.cd
 Makefile
 Makefile.*
 .qmake.stash
+*_resource.rc
 
 *.sln
 *.vcxproj*
@@ -27,12 +31,13 @@ Makefile.*
 
 # Build results
 [Dd]ebug/
-[Dd]ebugPublic/
 [Rr]elease/
 x64/
 build/
-bld/
 [Bb]in/
 [Oo]bj/
-*.xcodeproj/
 qt-app/Info.plist
+
+/.claude/
+/.codex/
+/.agents/

@@ -1,8 +1,13 @@
 #include "cpaneldisplaycontroller.h"
-#include "cpanelwidget.h"
 
+#include "cpanelwidget.h"
+#include "plugininterface/cfileviewer.h"
+
+
+// Submodule includes
 #include "assert/advanced_assert.h"
 #include "compiler/compiler_warnings_control.h"
+
 
 DISABLE_COMPILER_WARNINGS
 #include <QStackedWidget>
@@ -25,11 +30,11 @@ void CPanelDisplayController::setPanelWidget(CPanelWidget* panelWidget)
 	_panelWidget = panelWidget;
 
 	_panelStackedWidget->insertWidget(0, panelWidget);
-	if (!_quickViewActive)
+	if (!quickViewActive())
 		_panelStackedWidget->setCurrentIndex(0);
 
 	// Sanity check
-	assert_r((!_quickViewActive && _panelStackedWidget->count() == 1) || (_quickViewActive && _panelStackedWidget->count() == 2));
+	assert_r(_panelStackedWidget->count() == (quickViewActive() ? 2 : 1));
 }
 
 CPanelWidget* CPanelDisplayController::panelWidget() const
@@ -37,43 +42,33 @@ CPanelWidget* CPanelDisplayController::panelWidget() const
 	return _panelWidget;
 }
 
-void CPanelDisplayController::startQuickView(CFileCommanderViewerPlugin::WindowPtr<CPluginWindow>&& viewerWindow)
+void CPanelDisplayController::showQuickView(CFileCommanderViewerPlugin& plugin, const QString& filePath)
 {
-	if (!viewerWindow)
-		return;
-
-	// Sanity check
-	assert_r((!_quickViewActive && !_quickViewWindow) || (quickViewActive() && _quickViewWindow));
-
-	if (_quickViewActive)
+	if (_quickViewPlugin != &plugin)
+	{
 		endQuickView();
 
-	_quickViewWindow = std::move(viewerWindow);
-	_quickViewActive = _quickViewWindow ? true : false;
-	// Sanity check
-	assert_and_return_r(_panelStackedWidget && _panelStackedWidget->count() == 1, );
-	_quickViewWindow->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
-	_panelStackedWidget->addWidget(_quickViewWindow->centralWidget());
-	_panelStackedWidget->setCurrentIndex(1);
+		assert_and_return_r(_panelStackedWidget && _panelStackedWidget->count() == 1, );
+		_quickViewer = plugin.createViewer().release(); // The stacked widget owns it from here
+		_quickViewer->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored); // Keeps the panel's size hint independent of the content
+		_panelStackedWidget->addWidget(_quickViewer);
+		_panelStackedWidget->setCurrentIndex(1);
+		_quickViewPlugin = &plugin;
+	}
+
+	_quickViewer->loadFile(filePath);
+	_quickViewFilePath = filePath;
 }
 
 void CPanelDisplayController::endQuickView()
 {
-	// Sanity check
-	assert_r((!_quickViewActive && !_quickViewWindow) || (quickViewActive() && _quickViewWindow));
-
-	if (!_quickViewActive)
+	if (!quickViewActive())
 		return;
 
-	// Sanity check
 	assert_and_return_r(_panelStackedWidget && _panelStackedWidget->count() == 2, );
-	_panelStackedWidget->removeWidget(_panelStackedWidget->widget(1));
-
-	_quickViewActive = false;
-	_quickViewWindow.reset();
-}
-
-bool CPanelDisplayController::quickViewActive() const
-{
-	return _quickViewActive;
+	delete _quickViewer; // The stacked widget drops a deleted child
+	_quickViewer = nullptr;
+	_quickViewPlugin = nullptr;
+	_quickViewFilePath.clear();
+	_panelStackedWidget->setCurrentIndex(0);
 }

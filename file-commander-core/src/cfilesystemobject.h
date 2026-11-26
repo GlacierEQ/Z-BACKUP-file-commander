@@ -1,42 +1,59 @@
 #pragma once
 
+// Submodule includes
 #include "compiler/compiler_warnings_control.h"
 
+
 DISABLE_COMPILER_WARNINGS
-
-#ifdef CFILESYSTEMOBJECT_TEST
-#define QFileInfo QFileInfo_Test
-#define QDir QDir_Test
-
-#include <QFileInfo_Test>
-#else
-#include <QFileInfo>
-#endif
-
 #include <QString>
 #include <QStringBuilder>
+#include <QStringList>
+#include <QStringView>
 RESTORE_COMPILER_WARNINGS
 
+#include <optional>
 #include <stdint.h>
+#include <time.h>
 #include <vector>
 
-class QDir;
+namespace thin_io { struct directory_entry; }
 
 // Return the list of consecutive full paths leading from the specified target to its root.
 // E. g. C:/Users/user/Documents/ -> {C:/Users/user/Documents/, C:/Users/user/, C:/Users/, C:/}
-std::vector<QString> pathHierarchy(const QString& path); // Keeping this function here because it's covered by a CFileSystemObject test and needs the QFileInfo_Test include
+// Empty for a path that is not absolute.
+std::vector<QString> pathHierarchy(const QString& path);
 
-enum FileSystemObjectType { UnknownType, Directory, File, Bundle };
+// A view into absolutePath: the folder holding its item, ending with '/'. Empty for a root.
+[[nodiscard]] QStringView parentFolderOf(const QString& absolutePath);
 
+// The deepest folder that is or holds each path; a path other than an existing folder counts as its parent folder. Empty when there is none.
+// The items found under the paths are listed in it: see fileListFolderPrefix().
+[[nodiscard]] QString deepestFolderHolding(const QStringList& paths);
+
+// CFileSystemObject::hash() of the object with this fullAbsolutePath()
+// An empty path hashes to 0, so every empty object does: simpler for the callers
+[[nodiscard]] uint64_t pathHash(const QString& fullAbsolutePath);
+
+enum FileSystemObjectType : uint8_t { UnknownType, Directory, File, Bundle };
+
+// Field order: what sorting and lookups read comes first; the one-byte fields share one 8-byte slot
 struct CFileSystemObjectProperties {
-	uint64_t size = 0;
-	uint64_t hash = 0;
-	QString completeBaseName;
-	QString extension;
-	QString fullName;
 	QString fullPath;
 	FileSystemObjectType type = UnknownType;
 	bool exists = false;
+	// Symlink or junction; a Windows .lnk shortcut is not a link but a regular file
+	bool isLink = false;
+	// Windows: the hidden attribute, except on a drive root. POSIX: a leading dot, or UF_HIDDEN where the platform has it.
+	bool isHidden = false;
+	// POSIX: any execute permission bit. Windows: an .exe, .com, .bat or .cmd file.
+	bool isExecutable = false;
+	// The [..] entry, named ".."; fullPath is the parent folder's
+	bool isCdUp = false;
+	uint64_t size = 0;
+	uint64_t hash = 0;
+	// Seconds since the epoch; 0 when unknown, e.g. a creation time the filesystem does not record
+	time_t modificationTime = 0;
+	time_t creationTime = 0;
 };
 
 class CFileSystemObject
@@ -46,10 +63,19 @@ public:
 	CFileSystemObject(CFileSystemObject&&) noexcept = default;
 	CFileSystemObject(const CFileSystemObject&) = default;
 
-	explicit CFileSystemObject(const QFileInfo & fileInfo);
+	// Either separator on Windows. A path that is not absolute makes an empty object: see resolveUserPath() for typed text.
 	explicit CFileSystemObject(const QString& path);
+	// A listed child of parentPath, which ends with a separator
+	CFileSystemObject(const QString& parentPath, const thin_io::directory_entry& entry);
 
-	explicit CFileSystemObject(const QDir& dir);
+	// Builds the object in memory, deriving the hash and the name split from fullPath
+	explicit CFileSystemObject(CFileSystemObjectProperties properties);
+
+	// The [..] entry of dirPath's listing: the parent folder. Empty for a root.
+	[[nodiscard]] static std::optional<CFileSystemObject> cdUpEntryOf(const QString& dirPath);
+	// A directory at path, from the path's spelling alone, without reading the disk: only the path, type, hash and names are set.
+	// Empty for a path that is not absolute.
+	[[nodiscard]] static CFileSystemObject unverifiedDirectory(const QString& path);
 
 	template <typename T, typename U>
 	explicit CFileSystemObject(QStringBuilder<T, U>&& stringBuilder) : CFileSystemObject((QString)std::forward<QStringBuilder<T, U>>(stringBuilder)) {}
@@ -61,7 +87,6 @@ public:
 
 	CFileSystemObject& operator=(const QString& path);
 
-	void refreshInfo();
 	void setPath(const QString& path);
 
 	[[nodiscard]] bool operator==(const CFileSystemObject& other) const;
@@ -70,53 +95,49 @@ public:
 	[[nodiscard]] bool isValid() const;
 
 	[[nodiscard]] bool exists() const;
-	[[nodiscard]] const CFileSystemObjectProperties& properties() const;
 	[[nodiscard]] FileSystemObjectType type() const;
 	[[nodiscard]] bool isFile() const;
 	[[nodiscard]] bool isDir() const;
 	[[nodiscard]] bool isBundle() const;
-	[[nodiscard]] bool isEmptyDir() const;
 	[[nodiscard]] bool isCdUp() const; // returns true if it's ".." item
 	[[nodiscard]] bool isExecutable() const;
-	[[nodiscard]] bool isReadable() const;
-	// Apparently, it will return false for non-existing files
-	[[nodiscard]] bool isWriteable() const;
 	[[nodiscard]] bool isHidden() const;
 
-	[[nodiscard]] QString fullAbsolutePath() const;
+	// fullAbsolutePath() returns by reference, the names as views into it, parentDirPath() by value.
+	// The && overloads return a copy: a reference or a view taken from a temporary object would dangle.
+	[[nodiscard]] const QString& fullAbsolutePath() const &;
+	[[nodiscard]] QString fullAbsolutePath() const &&;
 	[[nodiscard]] QString parentDirPath() const;
 	[[nodiscard]] uint64_t size() const;
 	[[nodiscard]] uint64_t hash() const;
-	[[nodiscard]] const QFileInfo& qFileInfo() const;
-	[[nodiscard]] uint64_t rootFileSystemId() const;
-	[[nodiscard]] bool isNetworkObject() const;
-	[[nodiscard]] bool isSymLink() const;
-	[[nodiscard]] QString symLinkTarget() const;
+	[[nodiscard]] bool isLink() const;
 
 	[[nodiscard]] time_t creationTime() const;
 	[[nodiscard]] time_t modificationTime() const;
 
-	[[nodiscard]] bool isMovableTo(const CFileSystemObject& dest) const;
-
 	// A hack to store the size of a directory after it's calculated
 	void setDirSize(uint64_t size);
 
-	// File name without suffix, or folder name. Same as QFileInfo::completeBaseName.
-	[[nodiscard]] QString name() const;
+	// File name without its extension, or folder name
+	[[nodiscard]] QStringView name() const &;
+	[[nodiscard]] QString name() const &&;
 	// Filename + suffix for files, same as name() for folders
-	[[nodiscard]] QString fullName() const;
-	[[nodiscard]] QString extension() const;
+	[[nodiscard]] QStringView fullName() const &;
+	[[nodiscard]] QString fullName() const &&;
+	[[nodiscard]] QStringView extension() const &;
+	[[nodiscard]] QString extension() const &&;
 
 private:
+	// Only called by the constructors, on a default-constructed object. Appends the separator to a directory's fullPath.
+	void loadProperties(QString fullPath, const thin_io::directory_entry& entry);
+	// Sets _nameStart and _extensionDot; requires the final fullPath and type
+	void locateNameAndExtension();
+
+private:
+	// Member order: what the name getters, sorting and lookups read fits in the first 64 bytes
+	// The name runs from _nameStart to the end of fullPath, less a directory's trailing separator
+	uint32_t                    _nameStart = 0;
+	// The dot before the extension; the name's end when there is no extension
+	uint32_t                    _extensionDot = 0;
 	CFileSystemObjectProperties _properties;
-
-	static constexpr auto invalid_time = std::numeric_limits<time_t>::max();
-	mutable time_t _creationDate = invalid_time;
-	mutable time_t _modificationDate = invalid_time;
-	// Can be used to determine whether two objects are on the same drive
-	QFileInfo                   _fileInfo;
-	mutable uint64_t            _rootFileSystemId = std::numeric_limits<uint64_t>::max();
 };
-
-#undef QFileInfo
-#undef QDir

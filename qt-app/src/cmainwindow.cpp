@@ -1,75 +1,168 @@
 #include "cmainwindow.h"
-#include "progressdialogs/ccopymovedialog.h"
-#include "progressdialogs/cdeleteprogressdialog.h"
+
+#include "panel/cpanelwidget.h"
+#include "panel/columns.h"
+#include "panel/filelistwidget/cfilelistview.h"
+
+#include "iconprovider/ciconprovider.h"
 #include "progressdialogs/cfileoperationconfirmationprompt.h"
-#include "settings.h"
-#include "settings/csettings.h"
-#include "shell/cshell.h"
-#include "settingsui/csettingsdialog.h"
+#include "progressdialogs/waitwithprogressdialog.h"
+
+#include "commandoutput/ccommandoutputarea.h"
+#include "functionkeybar/cfunctionkeybutton.h"
+#include "themes/theme.h"
+
+#include "filessearchdialog/cfilessearchwindow.h"
+#include "programseditor/cuserprogramsdialog.h"
+#include "programseditor/userprogramsui.h"
+#include "tools/cbatchrenamedialog.h"
+#include "tools/cfilestatswindow.h"
+#include "tools/cfoldercomparisonwindow.h"
+#include "viewerwindow/cviewerwindow.h"
+#include "settings/csettingspageedit.h"
 #include "settings/csettingspageinterface.h"
 #include "settings/csettingspageoperations.h"
-#include "settings/csettingspageedit.h"
 #include "settings/csettingspageother.h"
-#include "pluginengine/cpluginengine.h"
-#include "panel/filelistwidget/cfilelistview.h"
-#include "panel/columns.h"
-#include "panel/cpanelwidget.h"
-#include "filesystemhelperfunctions.h"
-#include "filessearchdialog/cfilessearchwindow.h"
-#include "updaterUI/cupdaterdialog.h"
-#include "aboutdialog/caboutdialog.h"
-#include "widgets/cpersistentwindow.h"
-#include "widgets/widgetutils.h"
-#include "filesystemhelpers/filestatistics.h"
-#include "filesystemhelpers/filesystemhelpers.hpp"
-#include "tools/CFileStatsWindow.h"
+#include "aboutdialog/aboutdialog.h"
+
 #include "version.h"
+
+#include "settings.h"
+#include "fileoperationlaunch.h"
+#include "filecomparator/cfilecomparator.h"
+#include "filecomparator/cfoldercomparison.h"
+#include "filesearchengine/filesearchquery.h"
+#include "pluginengine/cpluginengine.h"
+#include "plugininterface/cfileviewer.h"
+#include "shell/cshell.h"
+#include "shell/cshellcommand.h"
+#include "filesystemhelperfunctions.h"
+#include "filesystemhelpers/filesystemhelpers.hpp"
+
+
+// Submodule includes
+#include "appdialogs/csettingsdialog.h"
+#include "appdialogs/csettingsnotifier.h"
+#include "appdialogs/reportbugdialog.h"
+#include "appimage/appimagedesktopentry.h"
+#include "assert/advanced_assert.h"
+#include "dialogs/csimpleprogressdialog.h"
+#include "dialogs/messagedialog.h"
+#include "fileoperations/fileoperationtexts.h"
+#include "fileoperations/fileoperationtypes.h"
+#include "fileoperationsui/cfileoperationdialog.h"
+#include "fileoperationsui/usermessagebox.h"
+#include "logger/cloggerinmemory.h"
+#include "qtcore_helpers/qdatetime_helpers.hpp"
+#include "qtcore_helpers/qstring_helpers.hpp"
+#include "shelloperations/cshelloperationrunner.h"
+#include "theme/cthemecontroller.h"
+#include "updaterUI/cupdaterdialog.h"
+#include "widgets/clineedit.h"
+#include "widgets/cmenubar.h"
+#include "widgets/cpersistenceenabler.h"
+#include "widgets/widgetutils.h"
+
 
 DISABLE_COMPILER_WARNINGS
 #include "ui_cmainwindow.h"
 
-#include "qtcore_helpers/qdatetime_helpers.hpp"
-#include "qtcore_helpers/qstring_helpers.hpp"
-
+#include <QCheckBox>
 #include <QCloseEvent>
+#include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFileIconProvider>
 #include <QInputDialog>
+#include <QLabel>
 #include <QLineEdit>
+#include <QCursor>
+#include <QMenu>
 #include <QMessageBox>
-#include <QPlainTextEdit>
 #include <QProcess>
+#include <QPushButton>
 #include <QScreen>
+#include <QSettings>
 #include <QShortcut>
 #include <QSortFilterProxyModel>
 #include <QTimer>
+#include <QUrl>
+#include <QVBoxLayout>
 #include <QWidgetList>
 #include <QWindow>
 RESTORE_COMPILER_WARNINGS
 
 #ifdef _WIN32
 #include <Windows.h>
+#include <CommCtrl.h>
+#include <CommonControls.h>
+#include <Dbt.h>
+#include <shellapi.h>
+#include <ShlObj.h>
+#include <wrl/client.h>
 #endif
 
+#include <algorithm>
+#include <initializer_list>
 #include <memory>
+#include <optional>
+#include <utility>
 
 // Main window settings keys
-#define KEY_RPANEL_STATE      QSL("Ui/RPanel/State")
-#define KEY_LPANEL_STATE      QSL("Ui/LPanel/State")
-#define KEY_RPANEL_GEOMETRY   QSL("Ui/RPanel/Geometry")
-#define KEY_LPANEL_GEOMETRY   QSL("Ui/LPanel/Geometry")
-#define KEY_SPLITTER_SIZES    QSL("Ui/Splitter")
+#define KEY_LEGACY_SPLITTER_STATE QSL("Ui/Splitter")
 #define KEY_LAST_ACTIVE_PANEL QSL("Ui/LastActivePanel")
 
 CMainWindow * CMainWindow::_instance = nullptr;
 
-CMainWindow::CMainWindow(QWidget *parent) noexcept :
+#ifdef _WIN32
+static constexpr UINT ShellChangeNotificationMessage = WM_APP + 1;
+#endif
+
+#ifdef _WIN32
+// Only the native-shell deletion path reports through this; that path is not compiled elsewhere.
+namespace
+{
+void showDeleteItemsError()
+{
+	if (auto* mainWindow = CMainWindow::get())
+		QMessageBox::warning(mainWindow, mainWindow->tr("Error deleting items"), mainWindow->tr("Failed to delete the selected items"));
+}
+}
+#endif
+
+static void showLaunchError(QWidget* parent, const QString& message, const QString& reason)
+{
+	QMessageBox box{ QMessageBox::Critical, CMainWindow::tr("Error"), message, QMessageBox::Ok, parent };
+	box.setInformativeText(reason);
+	box.exec();
+}
+
+static void launchProgram(QWidget* parent, const OsShell::ProgramInvocation& program)
+{
+	if (const auto launched = OsShell::runExecutable(program.programPath, program.arguments, program.workingDir); !launched)
+		showLaunchError(parent, CMainWindow::tr("Failed to launch %1").arg(toNativeSeparators(program.programPath)), launched.error());
+}
+
+CMainWindow::CMainWindow(CController& controller, CPluginEngine& pluginEngine, CShellOperationRunner& shellOperations, CIconProvider& iconProvider, QWidget *parent) noexcept :
 	QMainWindow(parent),
-	ui(new Ui::CMainWindow)
+	ui(new Ui::CMainWindow),
+	_controller(&controller),
+	_pluginEngine(pluginEngine),
+	_shellOperations(shellOperations),
+	_iconProvider(iconProvider)
 {
 	assert_r(!_instance);
 	_instance = this;
 	ui->setupUi(this);
+
+	_commandLineEdit = new CLineEdit;
+	_commandLineEdit->setSelectAllOnFocus(false); // as the line edit QComboBox makes
+	ui->_commandLine->setLineEdit(_commandLineEdit);
+
+	applyTheme();
+	connect(&CThemeController::instance(), &CThemeController::themeChanged, this, &CMainWindow::applyTheme);
 
 	_leftPanelDisplayController.setPanelStackedWidget(ui->leftWidget);
 	_leftPanelDisplayController.setPanelWidget(ui->leftPanel);
@@ -77,7 +170,8 @@ CMainWindow::CMainWindow(QWidget *parent) noexcept :
 	_rightPanelDisplayController.setPanelStackedWidget(ui->rightWidget);
 	_rightPanelDisplayController.setPanelWidget(ui->rightPanel);
 
-	installEventFilter(new CPersistenceEnabler(QSL("UI/MainWindow"), this));
+	// Headers off: the panels persist column layout and sort per tab
+	enablePersistence(this, QSL("UI/MainWindow"), CPersistenceEnabler::Delayed{ true }, CPersistenceEnabler::SetDefaultSize{ true }, CPersistenceEnabler::PersistViewHeaders{ false });
 
 	QSplitterHandle * handle = ui->splitter->handle(1);
 	handle->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -93,16 +187,17 @@ CMainWindow::CMainWindow(QWidget *parent) noexcept :
 	ui->_commandLine->installEventFilter(this);
 
 	_uiThreadTimer = new QTimer{ this };
+	_historyAutosaveTimer = new QTimer{ this };
 
 	initCore();
 
 	// Check for updates
-	CSettings s;
+	QSettings s;
 	if (s.value(KEY_OTHER_CHECK_FOR_UPDATES_AUTOMATICALLY, true).toBool() &&
 		s.value(KEY_LAST_UPDATE_CHECK_TIMESTAMP, fromTime_t(1)).toDateTime().msecsTo(QDateTime::currentDateTime()) >= 1000LL * 3600LL * 24LL)
 	{
 		s.setValue(KEY_LAST_UPDATE_CHECK_TIMESTAMP, QDateTime::currentDateTime());
-		auto* dlg = new CUpdaterDialog(this, REPO_NAME, VERSION_STRING, true);
+		auto* dlg = new CUpdaterDialog(this, REPO_NAME, RELEASE_ASSET_NAME, VERSION_STRING, true);
 		connect(dlg, &QDialog::rejected, dlg, &QDialog::deleteLater);
 		connect(dlg, &QDialog::accepted, dlg, &QDialog::deleteLater);
 	}
@@ -110,7 +205,19 @@ CMainWindow::CMainWindow(QWidget *parent) noexcept :
 
 CMainWindow::~CMainWindow() noexcept
 {
+#ifdef _WIN32
+	if (_shellNotificationId != 0)
+		::SHChangeNotifyDeregister(_shellNotificationId);
+#endif
+
 	_uiThreadTimer->disconnect();
+	_historyAutosaveTimer->disconnect();
+
+	// main() destroys the plugin engine and the controller after this window:
+	// - viewers are plugin code;
+	// - a Statistics window's scan runs on the controller's statistics pool.
+	for (QMainWindow* window : std::exchange(_toolWindows, {}))
+		delete window;
 
 	_instance = nullptr;
 	delete ui;
@@ -123,14 +230,12 @@ CMainWindow *CMainWindow::get()
 
 void CMainWindow::updateInterface()
 {
-	CSettings s;
-	ui->splitter->restoreState(s.value(KEY_SPLITTER_SIZES).toByteArray());
-	ui->leftPanel->restorePanelGeometry(s.value(KEY_LPANEL_GEOMETRY).toByteArray());
-	ui->leftPanel->restorePanelState(s.value(KEY_LPANEL_STATE).toByteArray());
-	ui->rightPanel->restorePanelGeometry(s.value(KEY_RPANEL_GEOMETRY).toByteArray());
-	ui->rightPanel->restorePanelState(s.value(KEY_RPANEL_STATE).toByteArray());
+	// Migration: older settings held the splitter state under this key; CPersistenceEnabler persists it now, and its own entry wins on show
+	QSettings s;
+	ui->splitter->restoreState(s.value(KEY_LEGACY_SPLITTER_STATE).toByteArray());
+	s.remove(KEY_LEGACY_SPLITTER_STATE);
 
-	ui->_commandLine->addItems(s.value(KEY_LAST_COMMANDS_EXECUTED).toStringList());
+	ui->_commandLine->setSettingsKeyForHistoryPersistence(KEY_LAST_COMMANDS_EXECUTED);
 	ui->_commandLine->lineEdit()->clear();
 
 	show();
@@ -143,12 +248,52 @@ void CMainWindow::updateInterface()
 		ui->leftPanel->setFocusToFileList();
 	else
 		ui->rightPanel->setFocusToFileList();
+
+	AppImageDesktopEntry::offerOnce(this);
+}
+
+void CMainWindow::applyTheme()
+{
+	const Theme& theme = appliedTheme();
+	const ThemeMetrics& metrics = theme.metrics;
+
+	// Each row has its own margins: the function key bar may reach the window's edges
+	ui->verticalLayout->setContentsMargins(0, 0, 0, 0);
+	// Half the margin at the top: the menu bar is above
+	ui->panelsLayout->setContentsMargins(metrics.windowMargin, metrics.windowMargin / 2, metrics.windowMargin, 0);
+	ui->commandLineLayout->setContentsMargins(metrics.commandLineMargin, 0, metrics.commandLineMargin, 0);
+	ui->buttons->setContentsMargins(metrics.functionKeyBarMargin, 0, metrics.functionKeyBarMargin, metrics.functionKeyBarMargin);
+	ui->buttons->setSpacing(metrics.functionKeySpacing);
+
+	ui->splitter->setHandleWidth(metrics.panelGap);
+	ui->verticalSplitter->setHandleWidth(metrics.panelGap);
+
+	for (CFunctionKeyButton* button : { ui->btnView, ui->btnEdit, ui->btnCopy, ui->btnMove, ui->btnNewFolder, ui->btnDelete })
+		button->setForm(theme.functionKeys);
+
+	std::optional<CMenuBar::LabelColors> menuBarLabels;
+	if (theme.menuBarMnemonicColor.isValid())
+		menuBarLabels = CMenuBar::LabelColors{ .text = theme.palette.text, .mnemonic = theme.menuBarMnemonicColor };
+	ui->menubar->setLabelColors(menuBarLabels);
+
+	std::optional<CLineEdit::BlockCursor> blockCursor;
+	if (theme.commandLineBlockCursor)
+		blockCursor = CLineEdit::BlockCursor{ .fill = theme.palette.accent, .text = theme.palette.surface, .glowRadius = metrics.glowRadius };
+	_commandLineEdit->setBlockCursor(blockCursor);
 }
 
 void CMainWindow::initButtons()
 {
-	connect(ui->btnView, &QPushButton::clicked, this, &CMainWindow::viewFile);
+	ui->btnView->setCaption(QSL("F3"), tr("View"));
+	ui->btnEdit->setCaption(QSL("F4"), tr("Edit"));
+	ui->btnCopy->setCaption(QSL("F5"), tr("Copy"));
+	ui->btnMove->setCaption(QSL("F6"), tr("Move"));
+	ui->btnNewFolder->setCaption(QSL("F7"), tr("New Folder"));
+	ui->btnDelete->setCaption(QSL("F8"), tr("Delete"));
+
+	connect(ui->btnView, &QPushButton::clicked, this, [this] { shiftKeyHeld() ? viewFileInTextViewer() : viewFile(); });
 	new QShortcut(QKeySequence(QSL("F3")), this, this, &CMainWindow::viewFile, Qt::WidgetWithChildrenShortcut);
+	new QShortcut(QKeySequence(QSL("Shift+F3")), this, this, &CMainWindow::viewFileInTextViewer, Qt::WidgetWithChildrenShortcut);
 
 	connect(ui->btnEdit, &QPushButton::clicked, this, &CMainWindow::editFile);
 	new QShortcut(QKeySequence(QSL("F4")), this, this, &CMainWindow::editFile, Qt::WidgetWithChildrenShortcut);
@@ -159,23 +304,43 @@ void CMainWindow::initButtons()
 	connect(ui->btnMove, &QPushButton::clicked, this, &CMainWindow::moveSelectedFiles);
 	new QShortcut(QKeySequence(QSL("F6")), this, this, &CMainWindow::moveSelectedFiles, Qt::WidgetWithChildrenShortcut);
 
-	connect(ui->btnNewFolder, &QPushButton::clicked, this, &CMainWindow::createFolder);
+	connect(ui->btnNewFolder, &QPushButton::clicked, this, [this] { shiftKeyHeld() ? createFile() : createFolder(); });
 	new QShortcut(QKeySequence(QSL("F7")),       this, this, &CMainWindow::createFolder, Qt::WidgetWithChildrenShortcut);
 	new QShortcut(QKeySequence(QSL("Shift+F7")), this, this, &CMainWindow::createFile, Qt::WidgetWithChildrenShortcut);
 
-	connect(ui->btnDelete, &QPushButton::clicked, this, &CMainWindow::deleteFiles);
-	connect(ui->btnDelete, &QPushButton::customContextMenuRequested, this, &CMainWindow::showRecycleBInContextMenu);
+	connect(ui->btnDelete, &QPushButton::clicked, this, [this] { shiftKeyHeld() ? deleteFilesIrrevocably() : deleteFiles(); });
+	connect(ui->btnDelete, &QPushButton::customContextMenuRequested, this, &CMainWindow::showTrashContextMenu);
 	new QShortcut(QKeySequence(QSL("F8")),     this, this, &CMainWindow::deleteFiles, Qt::WidgetWithChildrenShortcut);
 	new QShortcut(QKeySequence(QSL("Delete")), this, this, &CMainWindow::deleteFiles, Qt::WidgetWithChildrenShortcut);
 #ifdef __APPLE__
-	new QShortcut(QKeySequence(Qt::CTRL + Qt::Key_Backspace), this, this, &CMainWindow::deleteFiles, Qt::WidgetWithChildrenShortcut);
+	new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Backspace), this, this, &CMainWindow::deleteFiles, Qt::WidgetWithChildrenShortcut);
 #endif
 	new QShortcut(QKeySequence(QSL("Shift+F8")), this, this, &CMainWindow::deleteFilesIrrevocably, Qt::WidgetWithChildrenShortcut);
 	new QShortcut(QKeySequence(QSL("Shift+Delete")), this, this, &CMainWindow::deleteFilesIrrevocably, Qt::WidgetWithChildrenShortcut);
 
 	// Command line
-	ui->_commandLine->setSelectPreviousItemShortcut(QKeySequence(QSL("Ctrl+E")));
 	new QShortcut(QKeySequence(QSL("Ctrl+E")), this, this, &CMainWindow::selectPreviousCommandInTheCommandLine, Qt::WidgetWithChildrenShortcut);
+
+	// Buttons whose label reflects their Shift-modified action while Shift is held (mirrors the Shift+F* shortcuts above)
+	_shiftCaptions = {
+		{ ui->btnView,      ui->btnView->label(),      tr("View as text") },
+		{ ui->btnNewFolder, ui->btnNewFolder->label(), tr("New File") },
+		{ ui->btnDelete,    ui->btnDelete->label(),    tr("Delete permanently") }
+	};
+
+	connect(ui->leftPanel->fileListView(),  &CFileListView::shiftStateChanged, this, &CMainWindow::setShiftCaptions);
+	connect(ui->rightPanel->fileListView(), &CFileListView::shiftStateChanged, this, &CMainWindow::setShiftCaptions);
+}
+
+void CMainWindow::setShiftCaptions(bool shifted)
+{
+	for (const auto& caption : _shiftCaptions)
+		caption.button->setLabel(shifted ? caption.shifted : caption.normal);
+}
+
+bool CMainWindow::shiftKeyHeld()
+{
+	return (QApplication::keyboardModifiers() & Qt::ShiftModifier) != 0;
 }
 
 void CMainWindow::initActions()
@@ -183,22 +348,33 @@ void CMainWindow::initActions()
 	connect(ui->actionRefresh, &QAction::triggered, this, &CMainWindow::refresh);
 	connect(ui->actionFind, &QAction::triggered, this, &CMainWindow::findFiles);
 
-	connect(ui->actionCopy_current_item_s_path_to_clipboard, &QAction::triggered, this, [this]() {
-		_controller->copyCurrentItemPathToClipboard();
+	connect(ui->actionCopy_paths_to_clipboard, &QAction::triggered, this, [this]() {
+		if (_currentFileList)
+			_currentFileList->copySelectedItemsPathsToClipboard();
 	});
 
 	ui->actionExit->setShortcut(QKeySequence::Quit);
 	connect(ui->actionExit, &QAction::triggered, qApp, &QApplication::closeAllWindows);
 
-	connect(ui->actionOpen_Console_Here, &QAction::triggered, this, [this]() {
-		_controller->openTerminal(_currentFileList->currentDirPathNative());
-	});
+	connect(ui->actionGo_back, &QAction::triggered, this, [this]{ if (_currentFileList) _controller->navigateBack(_currentFileList->panelPosition()); });
+	connect(ui->actionGo_forward, &QAction::triggered, this, [this]{ if (_currentFileList) _controller->navigateForward(_currentFileList->panelPosition()); });
+	connect(ui->actionGo_to_root, &QAction::triggered, this, [this]{ if (_currentFileList) _currentFileList->toRoot(); });
+	ui->actionGo_to_root->setShortcuts({ ui->actionGo_to_root->shortcut(), QKeySequence{ QSL("Ctrl+\\") } });
+	connect(ui->actionGo_to_address_bar, &QAction::triggered, this, [this]{ if (_currentFileList) _currentFileList->focusPathNavigatorWithPathSelected(); });
 
-	connect(ui->actionOpen_Admin_console_here, &QAction::triggered, this, [this]() {
-		_controller->openTerminal(_currentFileList->currentDirPathNative(), true);
-	});
+	// QMenu renders the text after '\t' in the shortcut column instead of the real shortcut - used to also advertise mouse gestures
+	ui->actionGo_back->setText(ui->actionGo_back->text() + QSL("\tAlt+Left, Shift+Wheel Up"));
+	ui->actionGo_forward->setText(ui->actionGo_forward->text() + QSL("\tAlt+Right, Shift+Wheel Down"));
+	ui->actionClose_Tab->setText(ui->actionClose_Tab->text() + QSL("\tCtrl+W, MMB"));
 
-	ui->action_Show_hidden_files->setChecked(CSettings().value(KEY_INTERFACE_SHOW_HIDDEN_FILES, true).toBool());
+	connect(ui->actionConfigure_programs, &QAction::triggered, this, &CMainWindow::configureUserPrograms);
+	_userPrograms = loadUserPrograms();
+	rebuildProgramsMenu();
+
+	connect(ui->actionOpen_Console_Here, &QAction::triggered, this, [this] { openTerminalInCurrentFolder(false); });
+	connect(ui->actionOpen_Admin_console_here, &QAction::triggered, this, [this] { openTerminalInCurrentFolder(true); });
+
+	ui->action_Show_hidden_files->setChecked(_controller->showHiddenFiles());
 #ifndef _WIN32
 	ui->action_Show_hidden_files->setShortcut(QKeySequence{ QSL("Alt+H") }); // This is a common shortcut for Linux file managers
 #else
@@ -207,106 +383,169 @@ void CMainWindow::initActions()
 
 	connect(ui->action_Show_hidden_files, &QAction::triggered, this, &CMainWindow::showHiddenFiles);
 	connect(ui->actionShowAllFiles, &QAction::triggered, this, &CMainWindow::showAllFilesFromCurrentFolderAndBelow);
+	connect(ui->actionGoToFileLocation, &QAction::triggered, this, [this] {
+		if (_currentFileList)
+			_controller->goToItem(_currentFileList->panelPosition(), _controller->panel(_currentFileList->panelPosition()).currentItem());
+	});
 	connect(ui->action_Settings, &QAction::triggered, this, &CMainWindow::openSettingsDialog);
 	connect(ui->actionCalculate_occupied_space, &QAction::triggered, this, &CMainWindow::calculateStatistics);
 	connect(ui->actionCalculate_each_folder_s_size, &QAction::triggered, this, &CMainWindow::calculateEachFolderSize);
+	connect(ui->actionCompare_files, &QAction::triggered, this, &CMainWindow::compareFiles);
+	connect(ui->actionCompare_folders, &QAction::triggered, this, &CMainWindow::compareFolders);
+	connect(ui->actionBatch_rename, &QAction::triggered, this, &CMainWindow::batchRename);
+	connect(ui->actionJump_to_first_file, &QAction::triggered, this, [this]{ if (_currentFileList) _currentFileList->moveCursorToFirstFile(); });
 	connect(ui->actionQuick_view, &QAction::triggered, this, &CMainWindow::toggleQuickView);
 	connect(ui->actionFilter_items, &QAction::triggered, this, &CMainWindow::filterItemsByName);
 
 	connect(ui->action_Invert_selection, &QAction::triggered, this, &CMainWindow::invertSelection);
+	connect(ui->action_Select_by_pattern, &QAction::triggered, this, [this] { selectItemsByPattern(true); });
+	connect(ui->action_Deselect_by_pattern, &QAction::triggered, this, [this] { selectItemsByPattern(false); });
+	connect(ui->action_Select_by_extension, &QAction::triggered, this, [this] { if (_currentFileList) _currentFileList->selectFilesWithExtensionOfCurrentItem(); });
 
 	connect(ui->actionFull_screen_mode, &QAction::toggled, this, &CMainWindow::toggleFullScreenMode);
 	connect(ui->actionTablet_mode, &QAction::toggled, this, &CMainWindow::toggleTabletMode);
 
 	connect(ui->action_Check_for_updates, &QAction::triggered, this, &CMainWindow::checkForUpdates);
+	AppImageDesktopEntry::addToggleAction(*ui->menu_Help, this, ui->action_Report_a_bug);
+	connect(ui->action_Report_a_bug, &QAction::triggered, this, &CMainWindow::reportBug);
 	connect(ui->actionAbout, &QAction::triggered, this, &CMainWindow::about);
+
+	// Tabs menu. Actions route to the active panel's widget.
+	connect(ui->actionNew_Tab, &QAction::triggered, this, [this]{ if (_currentFileList) _currentFileList->createNewTab(); });
+	connect(ui->actionClose_Tab, &QAction::triggered, this, [this]{ if (_currentFileList) _currentFileList->closeCurrentTab(); });
+	connect(ui->actionReopen_Closed_Tab, &QAction::triggered, this, [this]{ if (_currentFileList) _currentFileList->reopenLastClosedTab(); });
+	connect(ui->actionDuplicate_Tab, &QAction::triggered, this, [this]{ if (_currentFileList) _currentFileList->duplicateCurrentTab(); });
+	connect(ui->actionClose_All_Other_Tabs, &QAction::triggered, this, [this]{ if (_currentFileList) _currentFileList->closeAllTabsExceptCurrent(); });
+	connect(ui->actionNext_Tab, &QAction::triggered, this, [this]{ if (_currentFileList) _currentFileList->switchTabBy(+1); });
+	connect(ui->actionPrevious_Tab, &QAction::triggered, this, [this]{ if (_currentFileList) _currentFileList->switchTabBy(-1); });
+	connect(ui->actionOpen_Folder_Under_Cursor_in_New_Tab, &QAction::triggered, this, [this]{ if (_currentFileList) _currentFileList->openCurrentItemInNewTab(); });
 }
 
-// For manual focus management
-void CMainWindow::tabKeyPressed()
+// Not along the focus chain: it holds other stops, such as the scroll buttons of a tab bar whose tabs do not fit
+bool CMainWindow::fileListTabNavigation()
 {
+	assert_and_return_r(_otherFileList, false);
+	if (otherPanelDisplayController().quickViewActive())
+		return false;
+
 	_otherFileList->setFocusToFileList();
+	return true;
 }
 
-bool CMainWindow::copyFiles(std::vector<CFileSystemObject>&& files, const QString & destDir)
+bool CMainWindow::launchFileTransfer(TransferKind kind, std::vector<CFileSystemObject>&& sources, const QString& destinationDirectory,
+	std::function<void(const OperationSummary&)> onCompletion)
 {
-	if (files.empty() || destDir.isEmpty())
+	if (sources.empty() || destinationDirectory.isEmpty())
 		return false;
 
-	// Fix for #91
+	// Raised before the prompt: a drop from another application leaves this window in the background (#91)
 	raise();
 	activateWindow();
 
-	const QString destPath = files.size() == 1 && files.front().isFile() ? cleanPath(destDir % nativeSeparator() % files.front().fullName()) : destDir;
-	CFileOperationConfirmationPrompt prompt(tr("Copy files"), tr("Copy %1 %2 to").arg(files.size()).arg(files.size() > 1 ? QSL("files") : QSL("file")), toNativeSeparators(destPath), this);
-	if (CSettings().value(KEY_OPERATIONS_ASK_FOR_COPY_MOVE_CONFIRMATION, true).toBool())
+	QStringList sourcePaths;
+	sourcePaths.reserve(static_cast<qsizetype>(sources.size()));
+	for (const CFileSystemObject& source : sources)
+		sourcePaths.push_back(source.fullAbsolutePath());
+
+	const QString prefill = prefillTransferDestination(kind, sourcePaths, destinationDirectory);
+	const QString caption = kind == TransferKind::Copy ? tr("Copy files") : tr("Move files");
+	const QString label = (kind == TransferKind::Copy ? tr("Copy %1 %2 to") : tr("Move %1 %2 to"))
+		.arg(sources.size()).arg(sources.size() > 1 ? tr("files") : tr("file"));
+
+	CFileOperationConfirmationPrompt prompt(caption, label, toNativeSeparators(prefill), kind == TransferKind::Copy, this);
+	if (QSettings().value(KEY_OPERATIONS_ASK_FOR_COPY_MOVE_CONFIRMATION, true).toBool())
 	{
 		if (prompt.exec() != QDialog::Accepted)
 			return false;
 	}
 
-	CCopyMoveDialog * dialog = new CCopyMoveDialog(this, operationCopy, std::move(files), toPosixSeparators(prompt.text()), this);
-	registerFileOperationDialog(dialog);
-	dialog->show();
-
-	return true;
-}
-
-bool CMainWindow::moveFiles(std::vector<CFileSystemObject>&& files, const QString & destDir)
-{
-	if (files.empty() || destDir.isEmpty())
+	auto request = makeUiTransferRequest(kind, sourcePaths, prompt.text(), destinationDirectory, prompt.linkMode());
+	if (!request)
+	{
+		QMessageBox::warning(this, tr("Operation cannot start"), requestValidationErrorText(request.error()));
 		return false;
-
-	// Fix for #91
-	raise();
-	activateWindow();
-
-	CFileOperationConfirmationPrompt prompt(tr("Move files"), tr("Move %1 %2 to").arg(files.size()).arg(files.size() > 1 ? QSL("files") : QSL("file")), toNativeSeparators(destDir), this);
-	if (CSettings().value(KEY_OPERATIONS_ASK_FOR_COPY_MOVE_CONFIRMATION, true).toBool())
-	{
-		if (prompt.exec() != QDialog::Accepted)
-			return false;
 	}
 
-	CCopyMoveDialog * dialog = new CCopyMoveDialog(this, operationMove, std::move(files), toPosixSeparators(prompt.text()), this);
-	registerFileOperationDialog(dialog);
-	dialog->show();
+	if (kind == TransferKind::Move)
+		closeViewedFilesWithin(sourcePaths);
 
+	auto* dialog = new CFileOperationDialog(std::move(*request), [this](QSize dialogFrameSize) { return nextBackgroundDialogPosition(dialogFrameSize); }, this);
+	dialog->setCompletionHandler([this, onCompletion = std::move(onCompletion)](const OperationSummary& summary) {
+		_controller->refreshUnwatchedViews();
+		if (onCompletion)
+			onCompletion(summary);
+	});
+	registerFileOperationDialog(dialog);
+	dialog->start(); // Shows itself once the operation proves long enough to be worth a window
 	return true;
 }
 
-QPoint CMainWindow::nextBackgroundDialogPosition() const
+void CMainWindow::closeViewedFilesWithin(const QStringList& paths)
 {
-	QPoint pos;
-	for (auto it = _activeFileOperationDialogs.rbegin(); it != _activeFileOperationDialogs.rend(); ++it)
-	{
-		CFileOperationDialogBase* dialog = *it;
-		if (!dialog->isInBackgroundMode())
-			continue;
+	const auto affected = [&paths](const QString& filePath) {
+		// A folder's path ends with a separator
+		return std::any_of(paths.cbegin(), paths.cend(), [&filePath](const QString& path) {
+			return filePath == path || (path.endsWith('/') && filePath.startsWith(path));
+		});
+	};
 
-		const QRect dialogGeometry = dialog->frameGeometry();
-		// Check if the dialog fits on screen
-		const QRect screenGeometry = screen()->availableGeometry();
-		const QPoint bottomRight = QPoint{ dialogGeometry.right(), frameGeometry().top() };
-		if (screenGeometry.contains(bottomRight.x() + dialogGeometry.width(), bottomRight.y() - dialogGeometry.height()))
-			return bottomRight;
-		else // No space left
-			return frameGeometry().topLeft() + QPoint{ 20, 20 };
+	// Quick view stays on its side when the active panel switches, so either side may host it
+	for (const CPanelDisplayController* controller : { &_leftPanelDisplayController, &_rightPanelDisplayController })
+	{
+		if (controller->quickViewActive() && affected(controller->quickViewFilePath()))
+			controller->quickViewer()->closeFile();
 	}
 
-	return frameGeometry().topLeft();
+	for (QMainWindow* window : _toolWindows)
+	{
+		if (auto* viewerWindow = dynamic_cast<CViewerWindow*>(window); viewerWindow && affected(viewerWindow->filePath()))
+			viewerWindow->viewer().closeFile();
+	}
+}
+
+QPoint CMainWindow::nextBackgroundDialogPosition(const QSize dialogFrameSize) const
+{
+	const QRect availableArea = screen()->availableGeometry();
+	const int areaRight = availableArea.x() + availableArea.width();
+	const int areaBottom = availableArea.y() + availableArea.height();
+
+	// A row is a band of this dialog's own height, so a taller neighbour straddling two bands blocks both.
+	for (int rowTop = availableArea.y(); rowTop + dialogFrameSize.height() <= areaBottom; rowTop += dialogFrameSize.height())
+	{
+		const QRect row{ availableArea.x(), rowTop, availableArea.width(), dialogFrameSize.height() };
+
+		int x = availableArea.x();
+		for (const CFileOperationDialog* dialog : _activeFileOperationDialogs)
+		{
+			if (!dialog->isInBackgroundMode())
+				continue;
+
+			const QRect frame = dialog->frameGeometry();
+			if (frame.intersects(row))
+				x = std::max(x, frame.x() + frame.width());
+		}
+
+		if (x + dialogFrameSize.width() <= areaRight)
+			return { x, rowTop };
+	}
+
+	return availableArea.topLeft(); // Every row is full: stack over the oldest
 }
 
 void CMainWindow::closeEvent(QCloseEvent *e)
 {
+	// Before the other top-level windows close: a cancelled exit must leave them open
+	if (!terminateRunningCommandsForExit())
+	{
+		e->ignore();
+		return;
+	}
+
 	if (e->type() == QCloseEvent::Close)
 	{
-		CSettings s;
-		s.setValue(KEY_SPLITTER_SIZES, ui->splitter->saveState());
-		s.setValue(KEY_LPANEL_GEOMETRY, ui->leftPanel->savePanelGeometry());
-		s.setValue(KEY_RPANEL_GEOMETRY, ui->rightPanel->savePanelGeometry());
-		s.setValue(KEY_LPANEL_STATE, ui->leftPanel->savePanelState());
-		s.setValue(KEY_RPANEL_STATE, ui->rightPanel->savePanelState());
+		// Every tab's sort and columns; the panels own that store.
+		ui->leftPanel->saveTabViewStates();
+		ui->rightPanel->saveTabViewStates();
 
 		// Close all other top-level windows (incl. the plugins), otherwise the app won't exit.
 		for (QWindow* w : QApplication::topLevelWindows())
@@ -318,6 +557,134 @@ void CMainWindow::closeEvent(QCloseEvent *e)
 
 	QMainWindow::closeEvent(e);
 }
+
+bool CMainWindow::terminateRunningCommandsForExit()
+{
+	const QStringList runningCommands = ui->commandOutputArea->runningCommands();
+	if (runningCommands.empty())
+		return true;
+
+	const auto choice = MessageDialog::question(this, tr("Commands still running"),
+		tr("Exiting terminates these commands and every program they started."),
+		{ tr("Terminate") }, 0, true, QMessageBox::Warning, runningCommands.join('\n'));
+	if (!choice)
+		return false;
+
+	ui->commandOutputArea->terminateRunningCommands();
+	return true;
+}
+
+void CMainWindow::changeEvent(QEvent *e)
+{
+	if (e->type() == QEvent::ThemeChange)
+		_iconProvider.invalidateCache();
+
+	QMainWindow::changeEvent(e);
+}
+
+#ifdef _WIN32
+
+// Reloads the icon named by a SHCNE_UPDATEIMAGE into this process's small system image list: the shell caches icons by
+// location, so an icon file overwritten in place keeps its old bitmap until then.
+// False when nothing was replaced, e.g. when this process has not loaded that icon.
+static bool reloadUpdatedShellIcon(const PCIDLIST_ABSOLUTE updateImageItem)
+{
+	const int imageIndex = ::SHHandleUpdateImage(updateImageItem);
+	if (imageIndex < 0)
+		return false;
+
+	// The small list only: CIconProviderImpl requests SHGFI_SMALLICON.
+	Microsoft::WRL::ComPtr<IImageList> imageList;
+	assert_and_return_r(SUCCEEDED(::SHGetImageList(SHIL_SMALL, IID_PPV_ARGS(&imageList))), false);
+
+	int iconSize = 0, iconHeight = 0;
+	assert_and_return_r(SUCCEEDED(imageList->GetIconSize(&iconSize, &iconHeight)), false);
+
+	// SHHandleUpdateImage has accepted the item as this struct.
+	const auto* update = reinterpret_cast<const SHChangeUpdateImageIDList*>(updateImageItem);
+	HICON icon = nullptr;
+	// Fails on a location that is not a file, or no longer exists.
+	if (FAILED(::SHDefExtractIconW(update->szName, update->iIconIndex, update->uFlags, &icon, nullptr, static_cast<UINT>(iconSize))) || !icon)
+		return false;
+
+	int replacedIndex = -1;
+	const bool replaced = SUCCEEDED(imageList->ReplaceIcon(imageIndex, icon, &replacedIndex));
+	::DestroyIcon(icon);
+	return replaced;
+}
+
+static void handleShellChangeNotification(CIconProvider& iconProvider, const WPARAM wParam, const LPARAM lParam)
+{
+	PIDLIST_ABSOLUTE* pidls = nullptr;
+	LONG event = 0;
+	const HANDLE lock = ::SHChangeNotification_Lock(reinterpret_cast<HANDLE>(wParam), static_cast<DWORD>(lParam), &pidls, &event);
+	assert_and_return_r(lock, );
+
+	if (event == SHCNE_ASSOCCHANGED)
+		iconProvider.invalidateCache();
+	else if (event == SHCNE_UPDATEIMAGE)
+	{
+		// The second PIDL carries the icon's location, the first is a placeholder
+		if (pidls && pidls[1] && reloadUpdatedShellIcon(pidls[1]))
+			iconProvider.invalidateCache();
+	}
+	else if (pidls && pidls[0]) // The first PIDL is the item; the remaining registered events leave the second empty
+	{
+		constexpr DWORD pathCapacity = 32768;
+		WCHAR path[pathCapacity];
+		if (::SHGetPathFromIDListEx(pidls[0], path, pathCapacity, GPFIDL_DEFAULT))
+			iconProvider.markIconStale(toPosixSeparators(QString::fromWCharArray(path)));
+	}
+
+	::SHChangeNotification_Unlock(lock);
+}
+
+void CMainWindow::showEvent(QShowEvent *e)
+{
+	QMainWindow::showEvent(e);
+
+	if (_shellNotificationId != 0)
+		return;
+
+	// Null pidl with fRecursive: the whole namespace. An item update can concern any cached path.
+	SHChangeNotifyEntry entry{};
+	entry.fRecursive = TRUE;
+
+	// UPDATEITEM is what overlay handlers send; UPDATEDIR and ATTRIBUTES cover a folder's own icon and attribute-driven overlays.
+	// UPDATEIMAGE is what SHUpdateImage sends for an icon file overwritten in place, e.g. by an installer.
+	constexpr LONG events = SHCNE_ASSOCCHANGED | SHCNE_UPDATEITEM | SHCNE_UPDATEDIR | SHCNE_ATTRIBUTES | SHCNE_UPDATEIMAGE;
+	// SHCNRF_NewDelivery: the PIDLs arrive in shared memory, mapped by SHChangeNotification_Lock. Without it they are
+	// pointers into the sender's process.
+	_shellNotificationId = ::SHChangeNotifyRegister(reinterpret_cast<HWND>(winId()), SHCNRF_ShellLevel | SHCNRF_NewDelivery, events, ShellChangeNotificationMessage, 1, &entry);
+	assert_r(_shellNotificationId != 0);
+}
+
+static void refreshPanelsOnRemovedDrives(CController& controller, const LPARAM lParam)
+{
+	const auto* const header = reinterpret_cast<const DEV_BROADCAST_HDR*>(lParam);
+	if (header == nullptr || header->dbch_devicetype != DBT_DEVTYP_VOLUME)
+		return;
+
+	const DWORD removedDrives = reinterpret_cast<const DEV_BROADCAST_VOLUME*>(header)->dbcv_unitmask; // Bit 0 is A:
+	for (int drive = 0; drive < 26; ++drive)
+	{
+		if ((removedDrives & (1u << drive)) != 0)
+			controller.refreshPanelsOnRemovedDrive(QChar{ 'A' + drive });
+	}
+}
+
+bool CMainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result)
+{
+	const MSG* msg = static_cast<const MSG*>(message);
+	if (msg->message == ShellChangeNotificationMessage)
+		handleShellChangeNotification(_iconProvider, msg->wParam, msg->lParam);
+	else if (msg->message == WM_DEVICECHANGE && msg->wParam == DBT_DEVICEREMOVECOMPLETE)
+		refreshPanelsOnRemovedDrives(*_controller, msg->lParam);
+
+	return QMainWindow::nativeEvent(eventType, message, result);
+}
+
+#endif
 
 bool CMainWindow::eventFilter(QObject *watched, QEvent *event)
 {
@@ -333,14 +700,30 @@ bool CMainWindow::eventFilter(QObject *watched, QEvent *event)
 
 void CMainWindow::itemActivated(qulonglong hash, CPanelWidget *panel)
 {
-	const auto result = _controller->itemHashExists(panel->panelPosition(), hash) ? _controller->itemActivated(hash, panel->panelPosition()) : FileOperationResultCode::ObjectDoesntExist;
-	switch (result)
+	auto result = _controller->itemActivated(hash, panel->panelPosition());
+	if (result.isProgram)
+	{
+		if (auto launched = OsShell::runExecutable(result.pathToLaunch, QString(), QFileInfo(result.pathToLaunch).absolutePath()); !launched)
+			result = { FileOperationResultCode::Fail, std::move(launched.error()) };
+	}
+	else if (!result.pathToLaunch.isEmpty())
+	{
+#ifdef _WIN32
+		if (auto opened = OsShell::openWithDefaultApplication(result.pathToLaunch, reinterpret_cast<void*>(winId())); !opened)
+			result = { FileOperationResultCode::Fail, std::move(opened.error()) };
+#else
+		if (!QDesktopServices::openUrl(QUrl::fromLocalFile(result.pathToLaunch)))
+			result.code = FileOperationResultCode::Fail; // Without a reason: QDesktopServices reports none
+#endif
+	}
+
+	switch (result.code)
 	{
 	case FileOperationResultCode::ObjectDoesntExist:
 		QMessageBox(QMessageBox::Warning, tr("Error"), tr("The file doesn't exist.")).exec();
 		break;
 	case FileOperationResultCode::Fail:
-		QMessageBox(QMessageBox::Critical, tr("Error"), tr("Failed to launch %1").arg(_controller->itemByHash(panel->panelPosition(), hash).fullAbsolutePath())).exec();
+		showLaunchError(this, tr("Failed to launch %1").arg(toNativeSeparators(_controller->itemByHash(panel->panelPosition(), hash).fullAbsolutePath())), result.errorText);
 		break;
 	case FileOperationResultCode::DirNotAccessible:
 		QMessageBox(QMessageBox::Critical, tr("No access"), tr("This item is not accessible.")).exec();
@@ -365,6 +748,11 @@ void CMainWindow::currentPanelChanged(const Panel panel)
 	else
 		assert_unconditional_r("Invalid \'panel\' argument");
 
+	if (_currentFileList)
+		_currentFileList->setShownAsActivePanel(true);
+	if (_otherFileList)
+		_otherFileList->setShownAsActivePanel(false);
+
 	if (!_currentFileList)
 	{
 		_commandLineCompleter.setModel(nullptr);
@@ -372,16 +760,22 @@ void CMainWindow::currentPanelChanged(const Panel panel)
 	}
 
 	_controller->activePanelChanged(_currentFileList->panelPosition());
-	CSettings().setValue(KEY_LAST_ACTIVE_PANEL, (int)_currentFileList->panelPosition());
+	QSettings().setValue(KEY_LAST_ACTIVE_PANEL, (int)_currentFileList->panelPosition());
 	ui->fullPath->setText(_controller->panel(_currentFileList->panelPosition()).currentDirPathNative());
-	CPluginEngine::get().currentPanelChanged(_currentFileList->panelPosition());
-	_commandLineCompleter.setModel(_currentFileList->sortModel());
+	_commandLineCompleter.setModel(_currentFileList->model());
 }
 
 void CMainWindow::uiThreadTimerTick()
 {
 	if (_controller)
 		_controller->uiThreadTimerTick();
+
+	_iconProvider.uiThreadTimerTick();
+}
+
+void CMainWindow::drainUiQueuesSoon()
+{
+	QMetaObject::invokeMethod(this, [this] { uiThreadTimerTick(); }, Qt::QueuedConnection);
 }
 
 // Window title management (#143)
@@ -417,80 +811,117 @@ void CMainWindow::splitterContextMenuRequested(QPoint pos)
 
 void CMainWindow::copySelectedFiles()
 {
-	if (_currentFileList && _otherFileList)
-		// Some algorithms rely on trailing slash for distinguishing between files and folders for non-existent items
-		copyFiles(_controller->items(_currentFileList->panelPosition(), _currentFileList->selectedItemsHashes()), _otherFileList->currentDirPathNative());
+	if (!_currentFileList || !_otherFileList)
+		return;
+
+	const Panel p = _currentFileList->panelPosition();
+	std::vector<CFileSystemObject> sources = _controller->panel(p).selectedItemsOrCurrentItem();
+	std::vector<qulonglong> sourceHashes;
+	sourceHashes.reserve(sources.size());
+	for (const CFileSystemObject& source : sources)
+		sourceHashes.push_back(source.hash());
+
+	// Only a copy deselects explicitly: a move or a deletion removes its sources, which deselects them
+	launchFileTransfer(TransferKind::Copy, std::move(sources), _otherFileList->currentDirPathNative(),
+		[this, p, tabId = _controller->activeTabId(p), sourceHashes = std::move(sourceHashes)](const OperationSummary& summary) {
+			_controller->deselectCopiedItems(p, tabId, sourceHashes, summary);
+			(p == Panel::LeftPanel ? ui->leftPanel : ui->rightPanel)->applyCoreSelection();
+		});
 }
 
 void CMainWindow::moveSelectedFiles()
 {
 	if (_currentFileList && _otherFileList)
-		// Some algorithms rely on trailing slash for distinguishing between files and folders for non-existent items
-		moveFiles(_controller->items(_currentFileList->panelPosition(), _currentFileList->selectedItemsHashes()), _otherFileList->currentDirPathNative());
+		launchFileTransfer(TransferKind::Move, _controller->panel(_currentFileList->panelPosition()).selectedItemsOrCurrentItem(), _otherFileList->currentDirPathNative());
 }
 
 void CMainWindow::deleteFiles()
 {
-	if (!_currentFileList)
-		return;
-
-#if defined _WIN32 || defined __APPLE__
-	auto items = _controller->items(_currentFileList->panelPosition(), _currentFileList->selectedItemsHashes());
-	std::vector<std::wstring> paths;
-	paths.reserve(items.size());
-	for (auto& item : items)
-		paths.emplace_back(toNativeSeparators(item.fullAbsolutePath()).toStdWString());
-
-	if (paths.empty())
-		return;
-
-#ifdef _WIN32
-	auto* windowHandle = reinterpret_cast<void*>(winId());
-#else
-	void* windowHandle = nullptr;
-#endif
-
-	_controller->execOnWorkerThread([=, this]() {
-		if (!OsShell::deleteItems(paths, true, windowHandle))
-			_controller->execOnUiThread([this]() {
-			QMessageBox::warning(this, tr("Error deleting items"), tr("Failed to delete the selected items"));
-		});
-	});
-
-#else
-	deleteFilesIrrevocably();
-#endif
+	performDeletion(true);
 }
 
 void CMainWindow::deleteFilesIrrevocably()
 {
+	performDeletion(false);
+}
+
+void CMainWindow::performDeletion(const bool toTrash)
+{
 	if (!_currentFileList)
 		return;
 
-	auto items = _controller->items(_currentFileList->panelPosition(), _currentFileList->selectedItemsHashes());
+	const auto items = _controller->panel(_currentFileList->panelPosition()).selectedItemsOrCurrentItem();
 	if (items.empty())
 		return;
+
+	QStringList sourcePaths;
+	sourcePaths.reserve(static_cast<qsizetype>(items.size()));
+	for (const auto& item : items)
+		sourcePaths.push_back(item.fullAbsolutePath());
+
+	const DeletionBackend backend = deletionBackendFor(toTrash, DesktopShellUse::Allowed);
+	if (backend == DeletionBackend::InternalJob)
+	{
+		if (QMessageBox::question(this, tr("Are you sure?"), tr("Do you want to delete the selected files and folders completely?"), QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes)
+			startPermanentDeletion(sourcePaths);
+		return;
+	}
+
+	// Precedes the shell's confirmation, where there is one: that runs on a worker thread
+	closeViewedFilesWithin(sourcePaths);
+
 #ifdef _WIN32
 	std::vector<std::wstring> paths;
 	paths.reserve(items.size());
-	for (auto& item : items)
-		paths.emplace_back(toNativeSeparators(item.fullAbsolutePath()).toStdWString());
+	for (const QString& path : sourcePaths)
+		paths.emplace_back(toNativeSeparators(path).toStdWString());
 
-	_controller->execOnWorkerThread([=, this]() {
-		if (!OsShell::deleteItems(paths, false, reinterpret_cast<void*>(winId())))
-			_controller->execOnUiThread([this]() {
-			QMessageBox::warning(this, tr("Error deleting items"), tr("Failed to delete the selected items"));
-		});
+	auto* windowHandle = WidgetUtils::nativeOwnerWinId(this);
+	const bool moveToTrash = backend == DeletionBackend::NativeShellTrash;
+	_shellOperations.run([this, paths = std::move(paths), moveToTrash, windowHandle]() {
+		if (!OsShell::deleteItems(paths, moveToTrash, windowHandle))
+			QMetaObject::invokeMethod(this, showDeleteItemsError, Qt::QueuedConnection);
+		QMetaObject::invokeMethod(this, [this] { _controller->refreshUnwatchedViews(); }, Qt::QueuedConnection);
 	});
 #else
-	if (QMessageBox::question(this, tr("Are you sure?"), tr("Do you want to delete the selected files and folders completely?"), QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes)
-	{
-		CDeleteProgressDialog * dialog = new CDeleteProgressDialog(this, std::move(items), _otherFileList->currentDirPathNative(), this);
-		registerFileOperationDialog(dialog);
-		dialog->show();
-	}
+	_controller->moveToTrash(std::move(sourcePaths), backend, [this](const std::vector<OsShell::TrashFailure>& failures) { offerPermanentDeletion(failures); });
 #endif
 }
+
+void CMainWindow::startPermanentDeletion(const QStringList& paths)
+{
+	auto request = makePermanentDeleteRequest(paths);
+	if (!request)
+	{
+		QMessageBox::warning(this, tr("Operation cannot start"), requestValidationErrorText(request.error()));
+		return;
+	}
+
+	closeViewedFilesWithin(paths);
+
+	auto* dialog = new CFileOperationDialog(std::move(*request), [this](QSize dialogFrameSize) { return nextBackgroundDialogPosition(dialogFrameSize); }, this);
+	dialog->setCompletionHandler([this](const OperationSummary&) { _controller->refreshUnwatchedViews(); });
+	registerFileOperationDialog(dialog);
+	dialog->start(); // Shows itself once the operation proves long enough to be worth a window
+}
+
+#ifndef _WIN32
+void CMainWindow::offerPermanentDeletion(const std::vector<OsShell::TrashFailure>& failures)
+{
+	QStringList failedPaths, details;
+	for (const OsShell::TrashFailure& failure : failures)
+	{
+		failedPaths.push_back(failure.path);
+		details.push_back(failure.path % QStringLiteral(": ") % failure.reason);
+	}
+
+	const QString text = failures.size() == 1
+		? tr("This item could not be moved to the trash. Delete it permanently?")
+		: tr("%1 items could not be moved to the trash. Delete them permanently?").arg(failures.size());
+	if (MessageDialog::question(this, tr("Cannot move to trash"), text, { tr("Delete permanently") }, 0, true, QMessageBox::Warning, details.join('\n')))
+		startPermanentDeletion(failedPaths);
+}
+#endif
 
 void CMainWindow::createFolder()
 {
@@ -498,7 +929,7 @@ void CMainWindow::createFolder()
 		return;
 
 	const auto currentItem = _currentFileList->currentItemHash() != 0 ? _controller->itemByHash(_currentFileList->panelPosition(), _currentFileList->currentItemHash()) : CFileSystemObject();
-	const QString currentItemName = !currentItem.isCdUp() ? currentItem.fullName() : QString();
+	const QString currentItemName = !currentItem.isCdUp() ? currentItem.fullName().toString() : QString();
 
 	QInputDialog dialog(this);
 	dialog.setWindowIcon(QFileIconProvider().icon(QFileIconProvider::Folder));
@@ -506,15 +937,12 @@ void CMainWindow::createFolder()
 	dialog.setLabelText(tr("Enter the name for the new directory"));
 	dialog.setTextValue(currentItemName);
 
-	const QString dirName = dialog.exec() == QDialog::Accepted ? dialog.textValue() : QString();// QInputDialog::getText(this, tr("New folder"), tr("Enter the name for the new directory"), QLineEdit::Normal, currentItemName);
+	const QString dirName = dialog.exec() == QDialog::Accepted ? dialog.textValue() : QString();
 	if (dirName.isEmpty())
 		return;
 
-	const auto result = _controller->createFolder(_currentFileList->currentDirPathNative(), toPosixSeparators(dirName));
-	if (result == FileOperationResultCode::TargetAlreadyExists)
-		QMessageBox::warning(this, tr("Item already exists"), tr("The folder %1 already exists.").arg(dirName));
-	else if (result != FileOperationResultCode::Ok)
-		QMessageBox::warning(this, tr("Failed to create item"), tr("Failed to create the folder %1").arg(dirName));
+	if (const auto message = _controller->createFolder(_currentFileList->panelPosition(), dirName))
+		showUserMessage(this, *message);
 }
 
 void CMainWindow::createFile()
@@ -523,7 +951,7 @@ void CMainWindow::createFile()
 		return;
 
 	const auto currentItem = _currentFileList->currentItemHash() != 0 ? _controller->itemByHash(_currentFileList->panelPosition(), _currentFileList->currentItemHash()) : CFileSystemObject();
-	const QString currentItemName = !currentItem.isCdUp() ? currentItem.fullName() : QString();
+	const QString currentItemName = !currentItem.isCdUp() ? currentItem.fullName().toString() : QString();
 
 	QInputDialog dialog(this);
 	dialog.setWindowIcon(QFileIconProvider().icon(QFileIconProvider::File));
@@ -535,11 +963,8 @@ void CMainWindow::createFile()
 	if (fileName.isEmpty())
 		return;
 
-	const auto result = _controller->createFile(_currentFileList->currentDirPathNative(), fileName);
-	if (result == FileOperationResultCode::TargetAlreadyExists)
-		QMessageBox::warning(this, tr("Item already exists"), tr("The file %1 already exists.").arg(fileName));
-	else if (result != FileOperationResultCode::Ok)
-		QMessageBox::warning(this, tr("Failed to create item"), tr("Failed to create the file %1").arg(fileName));
+	if (const auto message = _controller->createFile(_currentFileList->panelPosition(), fileName))
+		showUserMessage(this, *message);
 }
 
 void CMainWindow::invertSelection()
@@ -548,10 +973,40 @@ void CMainWindow::invertSelection()
 		_currentFileList->invertSelection();
 }
 
+void CMainWindow::selectItemsByPattern(const bool selected)
+{
+	if (!_currentFileList)
+		return;
+
+	QDialog dialog{ this };
+	dialog.setWindowTitle(selected ? tr("Select by pattern") : tr("Deselect by pattern"));
+	auto* pattern = new QLineEdit{ QStringLiteral("*") };
+	pattern->selectAll();
+	auto* filesOnly = new QCheckBox{ tr("&Files only") };
+	auto* buttons = new QDialogButtonBox{ QDialogButtonBox::Ok | QDialogButtonBox::Cancel };
+	buttons->button(QDialogButtonBox::Ok)->setText(selected ? tr("Select") : tr("Deselect"));
+	connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+
+	auto* layout = new QVBoxLayout{ &dialog };
+	layout->addWidget(new QLabel{ tr("Names matching (separate patterns with ;)") });
+	layout->addWidget(pattern);
+	layout->addWidget(filesOnly);
+	layout->addWidget(buttons);
+
+	if (dialog.exec() == QDialog::Accepted)
+		_currentFileList->setItemsSelectedByPattern(pattern->text(), selected, filesOnly->isChecked());
+}
+
 // Other UI commands
 void CMainWindow::viewFile()
 {
-	CPluginEngine::get().viewCurrentFile();
+	openViewerWindow({});
+}
+
+void CMainWindow::viewFileInTextViewer()
+{
+	openViewerWindow(ViewerCategory::Text);
 }
 
 void CMainWindow::editFile()
@@ -562,7 +1017,7 @@ void CMainWindow::editFile()
 	const QString defaultEditor;
 #endif
 
-	QString editorPath = CSettings().value(KEY_EDITOR_PATH, defaultEditor).toString();
+	QString editorPath = QSettings().value(KEY_EDITOR_PATH, defaultEditor).toString();
 	if (FileSystemHelpers::resolvePath(editorPath).isEmpty())
 	{
 		if (QMessageBox::question(this, tr("Editor not configured"), tr("No editor program has been configured (or the specified path doesn't exist). Do you want to specify the editor now?")) == QMessageBox::Yes)
@@ -576,24 +1031,22 @@ void CMainWindow::editFile()
 			if (editorPath.isEmpty())
 				return;
 
-			CSettings().setValue(KEY_EDITOR_PATH, editorPath);
+			QSettings().setValue(KEY_EDITOR_PATH, editorPath);
 		}
 		else
 			return;
 	}
 
-	const QString currentFile = _currentFileList ? _controller->itemByHash(_currentFileList->panelPosition(), _currentFileList->currentItemHash()).fullAbsolutePath() : QString();
+	const QString currentFile = currentItemPath();
 	if (!currentFile.isEmpty())
 	{
 #ifdef __APPLE__
-		QString program = CSettings().value(KEY_EDITOR_PATH).toString();
+		QString program = QSettings().value(KEY_EDITOR_PATH).toString();
 		bool started = false;
 		if (program.endsWith(".app"))
 			started = QProcess::startDetached("open", QStringList{"-a", program, currentFile});
 		else
 			started = QProcess::startDetached(program, QStringList{currentFile});
-
-		//const bool started = std::system((QString("open -a \"") +  + "\" --args \"" + currentFile + "\"").toUtf8().constData()) == 0;
 #else
 		const bool started = QProcess::startDetached(editorPath, {currentFile});
 #endif
@@ -603,10 +1056,33 @@ void CMainWindow::editFile()
 	}
 }
 
-void CMainWindow::showRecycleBInContextMenu(QPoint pos)
+void CMainWindow::openTerminalInCurrentFolder(bool admin)
 {
-	const QPoint globalPos = ui->btnDelete->mapToGlobal(pos) * ui->btnDelete->devicePixelRatioF(); // These coordinates ar egoing directly into the system API so need to account for scaling that Qt tries to abstract away.
-	OsShell::recycleBinContextMenu(globalPos.x(), globalPos.y(), reinterpret_cast<void*>(winId()));
+	if (const auto opened = OsShell::openTerminal(_currentFileList->currentDirPathNative(), admin); !opened)
+		showLaunchError(this, tr("Failed to open a terminal"), opened.error());
+}
+
+void CMainWindow::showTrashContextMenu()
+{
+#ifdef _WIN32
+	OsShell::recycleBinContextMenu(WidgetUtils::nativeOwnerWinId(this));
+#elif defined __linux__ || defined __FreeBSD__
+	QStringList volumeRoots;
+	for (const VolumeInfo& volume : _controller->volumes())
+		volumeRoots.push_back(volume.rootObjectInfo.fullAbsolutePath());
+	const OsShell::TrashContents contents = OsShell::trashContents(OsShell::trashFolders(volumeRoots));
+
+	QMenu menu{ this };
+	QAction* emptyTrash = menu.addAction(tr("Empty Trash"), [&] {
+		const QString question = contents.items.size() == 1
+			? tr("Permanently delete the item in the trash?")
+			: tr("Permanently delete the %1 items in the trash?").arg(contents.items.size());
+		if (QMessageBox::question(this, tr("Empty Trash"), question, QMessageBox::Yes | QMessageBox::No) == QMessageBox::Yes)
+			startPermanentDeletion(contents.items + contents.records);
+	});
+	emptyTrash->setEnabled(!contents.items.isEmpty());
+	menu.exec(QCursor::pos());
+#endif
 }
 
 void CMainWindow::toggleQuickView()
@@ -623,9 +1099,10 @@ void CMainWindow::filterItemsByName()
 		panel->showFilterEditor();
 }
 
-void CMainWindow::currentItemChanged(Panel /*p*/, qulonglong /*itemHash*/)
+void CMainWindow::currentItemChanged(Panel p, qulonglong /*itemHash*/)
 {
-	if (otherPanelDisplayController().quickViewActive())
+	// The quick view shows the current panel's item
+	if (_currentFileList && p == _currentFileList->panelPosition() && otherPanelDisplayController().quickViewActive())
 		quickViewCurrentFile();
 }
 
@@ -647,20 +1124,11 @@ void CMainWindow::toggleFullScreenMode(bool fullscreen)
 
 void CMainWindow::toggleTabletMode(bool tabletMode)
 {
-	static const int defaultFontSize = QApplication::font().pointSize();
-
 	ui->actionFull_screen_mode->toggle();
 
-	QFont f = QApplication::font();
-	f.setPointSize(tabletMode ? 24 : defaultFontSize);
-	QApplication::setFont(f);
-
-	auto widgets = QApplication::allWidgets();
-	for (auto* widget : widgets)
-	{
-		if (widget)
-			widget->setFont(f);
-	}
+	setTabletMode(tabletMode);
+	ui->leftPanel->setFileListFontFromSettings();
+	ui->rightPanel->setFileListFontFromSettings();
 }
 
 bool CMainWindow::executeCommand(const QString& commandLineText)
@@ -668,11 +1136,20 @@ bool CMainWindow::executeCommand(const QString& commandLineText)
 	if (!_currentFileList || commandLineText.isEmpty())
 		return false;
 
-	OsShell::executeShellCommand(commandLineText, _currentFileList->currentDirPathNative());
-	QMetaObject::invokeMethod(this, [this]() { CSettings().setValue(KEY_LAST_COMMANDS_EXECUTED, ui->_commandLine->items()); }, Qt::QueuedConnection); // Saving the list AFTER the combobox actually accepts the newly added item
+	ui->_commandLine->addToHistory(commandLineText);
+	runCommandLine(commandLineText, _currentFileList->currentDirPathNative());
 	clearCommandLineAndRestoreFocus();
 
 	return true;
+}
+
+void CMainWindow::runCommandLine(const QString& commandLine, const QString& workingDir)
+{
+	// A GUI program run through the shell would hold a pane open for its whole life; a failed check falls back to the shell
+	if (const auto guiProgram = OsShell::guiProgramInvocation(commandLine, workingDir))
+		launchProgram(this, *guiProgram);
+	else
+		ui->commandOutputArea->run(commandLine, workingDir);
 }
 
 void CMainWindow::selectPreviousCommandInTheCommandLine()
@@ -687,36 +1164,141 @@ void CMainWindow::clearCommandLineAndRestoreFocus()
 	_currentFileList->setFocusToFileList();
 }
 
-void CMainWindow::pasteCurrentFileName()
+void CMainWindow::appendCurrentItemToCommandLine(bool fullPath)
 {
-	if (_currentFileList && _currentFileList->currentItemHash() != 0)
-	{
-		QString textToAdd = _controller->itemByHash(_currentFileList->panelPosition(), _currentFileList->currentItemHash()).fullName();
-		if (textToAdd.contains(' '))
-			textToAdd = '\"' % textToAdd % '\"';
+	if (!_currentFileList || _currentFileList->currentItemHash() == 0)
+		return;
 
-		const QString newText = ui->_commandLine->lineEdit()->text().isEmpty() ? textToAdd : (ui->_commandLine->lineEdit()->text() % ' ' % textToAdd);
-		ui->_commandLine->lineEdit()->setText(newText);
-	}
+	const CFileSystemObject item = _controller->itemByHash(_currentFileList->panelPosition(), _currentFileList->currentItemHash());
+	QLineEdit* lineEdit = ui->_commandLine->lineEdit();
+	QString text = lineEdit->text();
+	if (!text.isEmpty())
+		text += ' ';
+
+	text += shellQuotedPath(fullPath ? toNativeSeparators(item.fullAbsolutePath()) : item.fullName().toString());
+	lineEdit->setText(text);
 }
 
-void CMainWindow::pasteCurrentFilePath()
+void CMainWindow::rebuildProgramsMenu()
 {
-	if (_currentFileList && _currentFileList->currentItemHash() != 0)
+	ui->menuPrograms->clear(); // Deletes the actions the menu owns; actionConfigure_programs belongs to the window
+	for (size_t i = 0; i < _userPrograms.size(); ++i)
 	{
-		QString textToAdd = toNativeSeparators(_controller->itemByHash(_currentFileList->panelPosition(), _currentFileList->currentItemHash()).fullAbsolutePath());
-		if (textToAdd.contains(' '))
-			textToAdd = '\"' % textToAdd % '\"';
+		const UserProgram& program = _userPrograms[i];
+		QString text = program.name;
+		text.replace('&', QStringLiteral("&&")); // Not a mnemonic marker
 
-		const QString newText = ui->_commandLine->lineEdit()->text().isEmpty() ? textToAdd : (ui->_commandLine->lineEdit()->text() % ' ' % textToAdd);
-		ui->_commandLine->lineEdit()->setText(newText);
+		QAction* action = ui->menuPrograms->addAction(userProgramIcon(program), text);
+		action->setShortcut(userProgramShortcut(i));
+		connect(action, &QAction::triggered, this, [this, i] { runUserProgram(_userPrograms[i]); });
 	}
+
+	if (!_userPrograms.empty())
+		ui->menuPrograms->addSeparator();
+	ui->menuPrograms->addAction(ui->actionConfigure_programs);
+}
+
+void CMainWindow::configureUserPrograms()
+{
+	if (!_currentFileList || !_otherFileList)
+		return;
+
+	CUserProgramsDialog dialog{ _userPrograms, placeholderValues(), [this](const UserProgram& program) { runUserProgram(program); }, this };
+	if (dialog.exec() != QDialog::Accepted)
+		return;
+
+	_userPrograms = dialog.programs();
+	saveUserPrograms(_userPrograms);
+	rebuildProgramsMenu();
+}
+
+void CMainWindow::runUserProgram(const UserProgram& program)
+{
+	if (!_currentFileList || !_otherFileList)
+		return;
+
+	const QString errorTitle = tr("Cannot run %1").arg(program.name);
+	const PlaceholderValues values = placeholderValues();
+	auto commandLine = expandPlaceholders(program.commandLine, values);
+	if (!commandLine)
+	{
+		QMessageBox::warning(this, errorTitle, placeholderErrorText(commandLine.error()));
+		return;
+	}
+
+	if (program.editBeforeRunning)
+	{
+		QInputDialog dialog{ this };
+		dialog.setWindowTitle(program.name);
+		dialog.setLabelText(tr("Command line:"));
+		dialog.setTextValue(*commandLine);
+		dialog.setMinimumWidth(dialog.fontMetrics().averageCharWidth() * 100);
+		if (dialog.exec() != QDialog::Accepted || dialog.textValue().trimmed().isEmpty())
+			return;
+
+		*commandLine = dialog.textValue();
+	}
+
+	const QString workingDir = workingDirFor(program, values);
+	if (const qsizetype maxLength = CShellCommand::maxCommandLength(workingDir); commandLine->size() > maxLength)
+	{
+		QMessageBox::warning(this, errorTitle, commandLineTooLongText(commandLine->size(), maxLength));
+		return;
+	}
+
+#ifdef _WIN32
+	// A console program launched directly closes its console on exit: keeping it open takes the shell
+	const auto invocation = program.keepTerminalOpen ? OsShell::guiProgramInvocation(*commandLine, workingDir) : OsShell::directInvocation(*commandLine, workingDir);
+	if (invocation)
+		launchProgram(this, *invocation);
+	else if (const auto started = CShellCommand::startInOwnConsole(*commandLine, workingDir, program.keepTerminalOpen); !started)
+		showLaunchError(this, errorTitle, started.error());
+#else
+	const auto started = program.runInTerminal ? OsShell::runCommandLineInTerminal(*commandLine, workingDir, program.keepTerminalOpen) : OsShell::runCommandLineDetached(*commandLine, workingDir);
+	if (!started)
+		showLaunchError(this, errorTitle, started.error());
+#endif
+}
+
+PlaceholderValues CMainWindow::placeholderValues() const
+{
+	const auto cursorItemPath = [this](const CPanelWidget* panel) {
+		const CFileSystemObject item = _controller->itemByHash(panel->panelPosition(), panel->currentItemHash());
+		return item.isCdUp() ? QString{} : item.fullAbsolutePath();
+	};
+
+	PlaceholderValues values{
+		.currentDir = _currentFileList->currentDirPathNative(),
+		.currentItem = cursorItemPath(_currentFileList),
+		.selection = {},
+		.otherDir = _otherFileList->currentDirPathNative(),
+		.otherItem = cursorItemPath(_otherFileList),
+	};
+
+	for (const CFileSystemObject& item : _controller->panel(_currentFileList->panelPosition()).selectedItemsOrCurrentItem())
+		values.selection.push_back(item.fullAbsolutePath());
+
+	return values;
 }
 
 void CMainWindow::refresh()
 {
-	if (_currentFileList)
-		_controller->refreshPanelContents(_currentFileList->panelPosition());
+	if (!_currentFileList)
+		return;
+
+	const Panel p = _currentFileList->panelPosition();
+
+	// The icons are refetched too, for overlay changes the shell never reported.
+	// markIconsStale runs after readCommittedContents returns: it calls the listeners, which must not run under the panel lock.
+	std::vector<QString> paths;
+	_controller->panel(p).readCommittedContents([&paths](const QString& /*folder*/, const FileListHashMap& contents) {
+		paths.reserve(contents.size());
+		for (const auto& entry : contents)
+			paths.push_back(entry.second.fullAbsolutePath());
+	});
+	_iconProvider.markIconsStale(paths);
+
+	_controller->refreshPanelContents(p);
 }
 
 void CMainWindow::findFiles()
@@ -724,28 +1306,15 @@ void CMainWindow::findFiles()
 	if (!_currentFileList)
 		return;
 
-	auto selectedHashes = _currentFileList->selectedItemsHashes(true);
-	std::vector<QString> selectedPaths;
-	if (!selectedHashes.empty())
-	{
-		selectedPaths.reserve(selectedHashes.size());
-		for (const auto hash : selectedHashes)
-			selectedPaths.push_back(_controller->activePanel().itemByHash(hash).fullAbsolutePath());
-	}
-	else
-		selectedPaths.push_back(_currentFileList->currentDirPathNative());
-
-
-	auto* fileSearchUi = new CFilesSearchWindow(selectedPaths, nullptr);
-	fileSearchUi->setAttribute(Qt::WA_DeleteOnClose);
+	// Deletes itself on close
+	auto* fileSearchUi = new CFilesSearchWindow(searchInFieldTextFor(_controller->panel(_currentFileList->panelPosition())), _iconProvider, nullptr);
+	trackToolWindow(fileSearchUi);
 	fileSearchUi->show();
 }
 
 void CMainWindow::showHiddenFiles()
 {
-	CSettings().setValue(KEY_INTERFACE_SHOW_HIDDEN_FILES, ui->action_Show_hidden_files->isChecked());
-	_controller->refreshPanelContents(Panel::LeftPanel);
-	_controller->refreshPanelContents(Panel::RightPanel);
+	_controller->setShowHiddenFiles(ui->action_Show_hidden_files->isChecked());
 }
 
 void CMainWindow::showAllFilesFromCurrentFolderAndBelow()
@@ -761,10 +1330,6 @@ void CMainWindow::openSettingsDialog()
 	settings.addSettingsPage(new CSettingsPageOperations(&settings));
 	settings.addSettingsPage(new CSettingsPageEdit(&settings));
 	settings.addSettingsPage(new CSettingsPageOther(&settings));
-	connect(&settings, &CSettingsDialog::settingsChanged, this, &CMainWindow::settingsChanged);
-
-	settings.adjustSize();
-
 	settings.exec();
 }
 
@@ -773,48 +1338,102 @@ void CMainWindow::calculateStatistics()
 	if (!_currentFileList)
 		return;
 
-	const auto hashes = _currentFileList->selectedItemsHashes();
-	const auto paths = _controller->panel(_currentFileList->panelPosition()).itemPathsByHashes(hashes);
-	const FileStatistics stats = calculateStatsFor(paths);
-	if (stats.empty())
+	const auto items = _controller->panel(_currentFileList->panelPosition()).selectedItemsOrCurrentItem();
+	std::vector<QString> paths;
+	paths.reserve(items.size());
+	for (const CFileSystemObject& item : items)
+		paths.push_back(item.fullAbsolutePath());
+
+	if (paths.empty())
 		return;
 
-	auto* statsWindow = new CFileStatsWindow(this, stats, *_controller);
-	statsWindow->setAttribute(Qt::WA_DeleteOnClose);
+	auto* statsWindow = new CFileStatsWindow(this, std::move(paths), *_controller, _iconProvider);
+	trackToolWindow(statsWindow);
 	WidgetUtils::centerWidgetOnScreen(statsWindow, 0.7);
-	statsWindow->show();
 }
 
 void CMainWindow::calculateEachFolderSize()
 {
+	if (_currentFileList)
+		_currentFileList->calculateEachFolderSize();
+}
+
+void CMainWindow::compareFiles()
+{
 	if (!_currentFileList)
 		return;
 
-	for (const auto& item : _controller->panel(_currentFileList->panelPosition()).list())
+	const Panel otherPanel = _otherFileList->panelPosition();
+	const auto files = filesToCompare(_controller->currentItem(_currentFileList->panelPosition()), _controller->currentItem(otherPanel),
+		_controller->currentFolderPath(otherPanel));
+	if (!files)
 	{
-		if (item.second.isDir() && !item.second.isCdUp())
-			_controller->displayDirSize(_currentFileList->panelPosition(), item.first);
+		showUserMessage(this, files.error());
+		return;
 	}
+
+	CFileComparator comparator{ files->pathA, files->pathB };
+	const bool finished = waitWithProgressDialog(this, tr("Comparing files"), tr("Comparing the selected files..."), [&comparator] { return comparator.finished(); },
+		[&comparator](CSimpleProgressDialog& dialog) { dialog.setValue(comparator.percent()); });
+	if (finished && comparator.result())
+		showUserMessage(this, fileComparisonResultMessage(*comparator.result(), *files));
+}
+
+void CMainWindow::compareFolders()
+{
+	CFolderComparison comparison{ _controller->panel(Panel::LeftPanel).currentDirPathPosix(), _controller->panel(Panel::RightPanel).currentDirPathPosix() };
+	const bool finished = waitWithProgressDialog(this, tr("Comparing folders"), tr("Scanning both folders..."), [&comparison] { return comparison.finished(); },
+		[&comparison](CSimpleProgressDialog& dialog) {
+			if (const std::optional<int> percent = comparison.percent())
+			{
+				dialog.setLabelText(tr("Comparing file contents..."));
+				dialog.setValue(*percent);
+			}
+		});
+	if (!finished || !comparison.result())
+		return;
+
+	auto* comparisonWindow = new CFolderComparisonWindow(this, comparison, *_controller);
+	trackToolWindow(comparisonWindow);
+	WidgetUtils::centerWidgetOnScreen(comparisonWindow, 0.7);
+	comparisonWindow->show();
+}
+
+void CMainWindow::batchRename()
+{
+	if (!_currentFileList)
+		return;
+
+	const auto items = _controller->panel(_currentFileList->panelPosition()).selectedItemsOrCurrentItem();
+	if (items.empty())
+		return;
+
+	CBatchRenameDialog dialog{ this, items };
+	dialog.exec();
+	_controller->refreshUnwatchedViews();
 }
 
 void CMainWindow::checkForUpdates()
 {
-	CSettings().setValue(KEY_LAST_UPDATE_CHECK_TIMESTAMP, QDateTime::currentDateTime());
-	CUpdaterDialog(this, REPO_NAME, VERSION_STRING).exec();
+	QSettings().setValue(KEY_LAST_UPDATE_CHECK_TIMESTAMP, QDateTime::currentDateTime());
+	CUpdaterDialog(this, REPO_NAME, RELEASE_ASSET_NAME, VERSION_STRING).exec();
 }
 
 void CMainWindow::about()
 {
-	CAboutDialog(this).exec();
+	showAboutDialog(this, _pluginEngine.activePluginInfo());
+}
+
+void CMainWindow::reportBug()
+{
+	ReportBugDialog::show(this, loggerInstance<CLoggerInMemory>(), QUrl("https://github.com/" + REPO_NAME + "/issues/new"));
 }
 
 void CMainWindow::settingsChanged()
 {
-	_controller->settingsChanged();
+	_iconProvider.settingsChanged();
 	ui->leftPanel->onSettingsChanged();
 	ui->rightPanel->onSettingsChanged();
-
-	qApp->setStyleSheet(CSettings().value(KEY_INTERFACE_STYLE_SHEET).toString());
 }
 
 void CMainWindow::focusChanged(QWidget * /*old*/, QWidget * now)
@@ -831,7 +1450,21 @@ void CMainWindow::focusChanged(QWidget * /*old*/, QWidget * now)
 			currentPanelChanged(Panel::RightPanel);
 }
 
-void CMainWindow::onPanelContentsChanged(Panel p, FileListRefreshCause /*operation*/)
+void CMainWindow::onPanelContentsChanged(Panel p, qulonglong tabId, FileListRefreshCause /*operation*/, const PanelContentsChange& /*change*/)
+{
+	if (tabId == _controller->activeTabId(p))
+		updatePathBarAndWindowTitle(p);
+}
+
+void CMainWindow::onPanelContentsInvalidated(Panel p, qulonglong tabId)
+{
+	// The tab's folder has already changed, so these are updated now rather than left showing the folder we came
+	// from for however long the listing takes.
+	if (tabId == _controller->activeTabId(p))
+		updatePathBarAndWindowTitle(p);
+}
+
+void CMainWindow::updatePathBarAndWindowTitle(Panel p)
 {
 	if (_currentFileList && p == _currentFileList->panelPosition())
 		ui->fullPath->setText(_controller->panel(p).currentDirPathNative());
@@ -841,25 +1474,25 @@ void CMainWindow::onPanelContentsChanged(Panel p, FileListRefreshCause /*operati
 
 void CMainWindow::initCore()
 {
-	_controller = std::make_unique<CController>();
-	ui->leftPanel->init(_controller.get());
-	ui->rightPanel->init(_controller.get());
+	ui->leftPanel->init(_controller, _shellOperations, _iconProvider);
+	ui->rightPanel->init(_controller, _shellOperations, _iconProvider);
 
-	_controller->activePanelChanged((Panel)CSettings().value(KEY_LAST_ACTIVE_PANEL, (int)Panel::LeftPanel).toInt());
+	_controller->activePanelChanged((Panel)QSettings().value(KEY_LAST_ACTIVE_PANEL, (int)Panel::LeftPanel).toInt());
 
 	connect(qApp, &QApplication::focusChanged, this, &CMainWindow::focusChanged);
+	connect(std::addressof(CSettingsNotifier::instance()), &CSettingsNotifier::settingsChanged, this, &CMainWindow::settingsChanged);
 
-	_controller->pluginProxy().setToolMenuEntryCreatorImplementation([this](const std::vector<CPluginProxy::MenuTree>& menuEntries) {createToolMenuEntries(menuEntries); });
-	// Need to load the plugins only after the menu creator has been set
-	_controller->loadPlugins();
+	_pluginEngine.loadPlugins();
+	for (const auto& pluginMenuEntries : _pluginEngine.toolMenuEntries())
+		createToolMenuEntries(ui->menuCommands, pluginMenuEntries);
 
 	_currentFileList = ui->leftPanel;
 	_otherFileList = ui->rightPanel;
 
-	connect(ui->leftPanel->fileListView(), &CFileListView::ctrlEnterPressed, this, &CMainWindow::pasteCurrentFileName);
-	connect(ui->rightPanel->fileListView(), &CFileListView::ctrlEnterPressed, this, &CMainWindow::pasteCurrentFileName);
-	connect(ui->leftPanel->fileListView(), &CFileListView::ctrlShiftEnterPressed, this, &CMainWindow::pasteCurrentFilePath);
-	connect(ui->rightPanel->fileListView(), &CFileListView::ctrlShiftEnterPressed, this, &CMainWindow::pasteCurrentFilePath);
+	connect(ui->leftPanel->fileListView(), &CFileListView::ctrlEnterPressed, this, [this] { appendCurrentItemToCommandLine(false); });
+	connect(ui->rightPanel->fileListView(), &CFileListView::ctrlEnterPressed, this, [this] { appendCurrentItemToCommandLine(false); });
+	connect(ui->leftPanel->fileListView(), &CFileListView::ctrlShiftEnterPressed, this, [this] { appendCurrentItemToCommandLine(true); });
+	connect(ui->rightPanel->fileListView(), &CFileListView::ctrlShiftEnterPressed, this, [this] { appendCurrentItemToCommandLine(true); });
 
 	connect(ui->leftPanel, &CPanelWidget::currentItemChangedSignal, this, &CMainWindow::currentItemChanged);
 	connect(ui->rightPanel, &CPanelWidget::currentItemChangedSignal, this, &CMainWindow::currentItemChanged);
@@ -867,75 +1500,62 @@ void CMainWindow::initCore()
 	connect(ui->leftPanel, &CPanelWidget::itemActivated, this, &CMainWindow::itemActivated);
 	connect(ui->rightPanel, &CPanelWidget::itemActivated, this, &CMainWindow::itemActivated);
 
+	// The path bar and title are updated here too: switching to a tab whose listing is still current sends no contents notification
+	const auto onActiveTabChanged = [this](const Panel p) {
+		if (_currentFileList)
+			_commandLineCompleter.setModel(_currentFileList->model());
+		updatePathBarAndWindowTitle(p);
+	};
+	connect(ui->leftPanel, &CPanelWidget::activeTabChanged, this, [onActiveTabChanged] { onActiveTabChanged(Panel::LeftPanel); });
+	connect(ui->rightPanel, &CPanelWidget::activeTabChanged, this, [onActiveTabChanged] { onActiveTabChanged(Panel::RightPanel); });
+
 	ui->leftPanel->fileListView()->addEventObserver(this);
 	ui->rightPanel->fileListView()->addEventObserver(this);
 
 	initButtons();
 	initActions();
 
-	ui->leftPanel->setPanelPosition(Panel::LeftPanel);
-	ui->rightPanel->setPanelPosition(Panel::RightPanel);
+	ui->leftPanel->initPanel(Panel::LeftPanel);
+	ui->rightPanel->initPanel(Panel::RightPanel);
 
 	ui->fullPath->clear();
 
 	ui->leftWidget->setCurrentIndex(0); // PanelWidget
 	ui->rightWidget->setCurrentIndex(0); // PanelWidget
 
-	_controller->panel(Panel::LeftPanel).addPanelContentsChangedListener(this);
-	_controller->panel(Panel::RightPanel).addPanelContentsChangedListener(this);
+	// Through the controller so it attaches to every tab of the side, not just the one active right now.
+	_controller->setPanelContentsChangedListener(Panel::LeftPanel, this);
+	_controller->setPanelContentsChangedListener(Panel::RightPanel, this);
 
 	connect(_uiThreadTimer, &QTimer::timeout, this, &CMainWindow::uiThreadTimerTick);
-	_uiThreadTimer->start(10);
+	// Must stay above 20 ms: Qt on Windows runs a shorter coarse timer as a precise multimedia timer with 1 ms resolution.
+	_uiThreadTimer->start(33);
+
+	connect(_historyAutosaveTimer, &QTimer::timeout, this, [this] { _controller->saveHistory(); });
+	_historyAutosaveTimer->start(5 * 60 * 1000);
 }
 
-void CMainWindow::createToolMenuEntries(const std::vector<CPluginProxy::MenuTree>& menuEntries)
+void CMainWindow::createToolMenuEntries(QMenu* menu, const std::vector<CPluginProxy::MenuTree>& menuEntries)
 {
-	QMenuBar * menu = menuBar();
-	if (!menu)
-		return;
-
-	static QMenu * toolMenu = nullptr; // Shouldn't have to be static, but 2 subsequent calls to this method result in "Tools" being added twice. QMenuBar needs event loop to update its children?..
-									   // TODO: make it a class member
-
-	for (auto* topLevelMenu : menu->findChildren<QMenu*>())
-	{
-		// TODO: make sure this plays nicely with localization (#145)
-		if (topLevelMenu->title().remove('&') == QL1("Tools"))
-		{
-			toolMenu = topLevelMenu;
-			break;
-		}
-	}
-
-	if (!toolMenu)
-	{
-		// TODO: make sure this plays nicely with localization (#145)
-		toolMenu = new QMenu(QSL("Tools"));
-		menu->addMenu(toolMenu);
-	}
-	else
-		toolMenu->addSeparator();
-
+	assert_r(menu);
+	menu->addSeparator();
 	for (const auto& menuTree : menuEntries)
-		addToolMenuEntriesRecursively(menuTree, toolMenu);
-
-	toolMenu->addSeparator();
+		addToolMenuEntriesRecursively(menuTree, menu);
 }
 
-void CMainWindow::addToolMenuEntriesRecursively(const CPluginProxy::MenuTree& entry, QMenu* toolMenu)
+void CMainWindow::addToolMenuEntriesRecursively(const CPluginProxy::MenuTree& entry, QMenu* parentMenu)
 {
-	assert_r(toolMenu);
-	QAction* action = toolMenu->addAction(entry.name);
-
+	assert_r(parentMenu);
 	if (entry.children.empty())
 	{
 		const auto handler = entry.handler;
-		QObject::connect(action, &QAction::triggered, [handler](bool) {handler(); });
+		QObject::connect(parentMenu->addAction(entry.icon, entry.name), &QAction::triggered, [handler](bool) {handler(); });
 	}
 	else
 	{
+		QMenu* submenu = parentMenu->addMenu(entry.icon, entry.name);
 		for (const auto& childEntry : entry.children)
-			addToolMenuEntriesRecursively(childEntry, toolMenu);
+			addToolMenuEntriesRecursively(childEntry, submenu);
 	}
 }
 
@@ -965,15 +1585,42 @@ CPanelDisplayController& CMainWindow::otherPanelDisplayController()
 
 bool CMainWindow::fileListReturnPressed()
 {
-	return _currentFileList ? executeCommand(ui->_commandLine->currentText()) : false;
+	if (!_currentFileList)
+		return false;
+
+	return executeCommand(ui->_commandLine->currentText());
+}
+
+QString CMainWindow::currentItemPath() const
+{
+	return _currentFileList ? _controller->itemByHash(_currentFileList->panelPosition(), _currentFileList->currentItemHash()).fullAbsolutePath() : QString{};
+}
+
+void CMainWindow::openViewerWindow(const QString& requiredCategory)
+{
+	const QString path = currentItemPath();
+	CFileCommanderViewerPlugin* plugin = _pluginEngine.viewerForFile(path, requiredCategory);
+	if (!plugin)
+		return;
+
+	auto* window = new CViewerWindow(plugin->createViewer(), plugin->category());
+	trackToolWindow(window);
+
+	window->loadFile(path);
+	window->showNormal();
+	window->activateWindow();
+	window->raise();
 }
 
 void CMainWindow::quickViewCurrentFile()
 {
-	otherPanelDisplayController().startQuickView(CPluginEngine::get().createViewerWindowForCurrentFile());
+	// No viewer for the item (a folder, say): the previous file stays on display
+	const QString path = currentItemPath();
+	if (CFileCommanderViewerPlugin* plugin = _pluginEngine.viewerForFile(path))
+		otherPanelDisplayController().showQuickView(*plugin, path);
 }
 
-void CMainWindow::registerFileOperationDialog(CFileOperationDialogBase* dialog)
+void CMainWindow::registerFileOperationDialog(CFileOperationDialog* dialog)
 {
 	_activeFileOperationDialogs.push_back(dialog);
 	connect(dialog, &QObject::destroyed, this, &CMainWindow::onFileDialogFinished);
@@ -983,4 +1630,10 @@ void CMainWindow::onFileDialogFinished(QObject* object)
 {
 	const size_t count = std::erase(_activeFileOperationDialogs, object);
 	assert_and_return_r(count > 0, );
+}
+
+void CMainWindow::trackToolWindow(QMainWindow* window)
+{
+	_toolWindows.push_back(window);
+	connect(window, &QObject::destroyed, this, [this, window] { std::erase(_toolWindows, window); });
 }

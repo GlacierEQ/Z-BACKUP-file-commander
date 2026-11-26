@@ -1,10 +1,17 @@
 #pragma once
 
 #include "favoritelocationslist/cfavoritelocations.h"
+#include "filesystemhelpers/folderavailabilitychecker.h"
+
 
 DISABLE_COMPILER_WARNINGS
 #include <QDialog>
+#include <QHash>
+#include <QString>
+#include <QTimer>
 RESTORE_COMPILER_WARNINGS
+
+#include <optional>
 
 class QTreeWidgetItem;
 
@@ -12,25 +19,38 @@ namespace Ui {
 class CFavoriteLocationsEditor;
 }
 
-class CFavoriteLocationsListItem;
-
+// Edits a copy of the favorites held in the tree items: OK saves the tree, Cancel discards it
 class CFavoriteLocationsEditor final : public QDialog
 {
 public:
-	explicit CFavoriteLocationsEditor(QWidget *parent = nullptr) noexcept;
+	// currentFolderPosix: the folder a new location starts with, and the one relative paths are resolved against
+	CFavoriteLocationsEditor(QWidget* parent, QString currentFolderPosix);
 	~CFavoriteLocationsEditor() override;
 
-private:
-	void currentItemChanged(QTreeWidgetItem * current, QTreeWidgetItem * previous);
-	void contextMenu(const QPoint& pos);
-	void nameEdited(const QString& newName);
-	void locationEdited(const QString& newLocation);
-
-	void fillUI();
-	void addLocationsToTreeWidget(std::vector<CLocationsCollection>& parentList, std::vector<CLocationsCollection>::iterator & locationCollectionListIterator, QTreeWidgetItem * parent);
+	void accept() override;
 
 private:
-	Ui::CFavoriteLocationsEditor *ui;
-	CFavoriteLocations& _locations;
-	CFavoriteLocationsListItem* _currentItem;
+	[[nodiscard]] QTreeWidgetItem* newTreeItem(const CLocationsCollection& favorite);
+	// After the current item, in its group; at the end of the top level without a current item
+	void insertNewItem(const CLocationsCollection& favorite);
+	void deleteSelectedItems();
+	void browseForFolder(QTreeWidgetItem* item);
+
+	// key: an arrow. Up and Down move within the group, Left out of it, and Right into the group above.
+	void moveCurrentItem(Qt::Key key);
+	void applyFilter(const QString& text);
+
+	// Dims a location until its folder is found, and starts the check when its result is not known yet
+	void updateAvailability(QTreeWidgetItem* item);
+	void showAvailability(QTreeWidgetItem* item, std::optional<bool> available);
+	void showFinishedAvailabilityChecks();
+
+private:
+	Ui::CFavoriteLocationsEditor* const ui;
+	CFavoriteLocations& _favorites;
+	const QString _currentFolderPosix;
+
+	CFolderAvailabilityChecker _availabilityChecker;
+	QHash<QString, bool> _folderAvailability; // By the path resolved with resolveUserPath()
+	QTimer _availabilityPollTimer;
 };

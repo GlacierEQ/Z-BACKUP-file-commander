@@ -1,44 +1,63 @@
 #pragma once
 
-#include "cpanel.h"
 #include "plugininterface/cfilecommanderviewerplugin.h"
+#include "plugininterface/cpluginproxy.h"
+
+
+// Submodule includes
+#include "compiler/compiler_warnings_control.h"
+
+
+DISABLE_COMPILER_WARNINGS
+#include <QString>
+RESTORE_COMPILER_WARNINGS
 
 #include <memory>
 #include <vector>
 
-enum PanelPosition : int;
 class QLibrary;
+class CController;
+class CPluginProxyImpl;
 
-class CPluginEngine final : public PanelContentsChangedListener
+class CPluginEngine final
 {
 public:
-	CPluginEngine();
-	~CPluginEngine() override;
+	explicit CPluginEngine(CController& controller) noexcept;
+	~CPluginEngine();
 
 	CPluginEngine& operator=(const CPluginEngine& other) = delete;
 	CPluginEngine(const CPluginEngine& other) = delete;
 
-	static CPluginEngine& get();
+	struct PluginInfo
+	{
+		QString name;
+		QString description; // Empty unless the plugin overrides CFileCommanderPlugin::description()
+		CFileCommanderPlugin::PluginType type;
+	};
 
 	void loadPlugins();
-	std::vector<QString> activePluginNames();
+	[[nodiscard]] std::vector<PluginInfo> activePluginInfo() const;
+	// One list per plugin that registered Commands menu entries, in load order.
+	[[nodiscard]] std::vector<std::vector<CPluginProxy::MenuTree>> toolMenuEntries() const;
 
-	// CPanel observers
-	void onPanelContentsChanged(Panel p, FileListRefreshCause operation) override;
-
-	void selectionChanged(Panel p, const std::vector<qulonglong>& selectedItemsHashes);
-	void currentItemChanged(Panel p, qulonglong currentItemHash);
-	void currentPanelChanged(Panel p);
-
-// Operations
-	void viewCurrentFile();
-	CFileCommanderViewerPlugin::WindowPtr<CPluginWindow> createViewerWindowForCurrentFile();
+	// Null for an empty path and for a file no viewer accepts.
+	// An empty requiredCategory matches any viewer (auto-detect by file type, with the text viewer as fallback); a non-empty one restricts to viewers of that category().
+	[[nodiscard]] CFileCommanderViewerPlugin* viewerForFile(const QString& path, const QString& requiredCategory = {}) const;
 
 private:
-	static PanelPosition pluginPanelEnumFromCorePanelEnum(Panel p);
+	struct LoadedPlugin
+	{
+		LoadedPlugin(std::unique_ptr<QLibrary> module, std::unique_ptr<CPluginProxyImpl> proxy,
+			std::unique_ptr<CFileCommanderPlugin> instance) noexcept;
+		LoadedPlugin(LoadedPlugin&&) noexcept = default;
+		~LoadedPlugin();
 
-	CFileCommanderViewerPlugin * viewerForCurrentFile();
+		// ~LoadedPlugin destroys the proxy first to retire its tasks while the instance and module are still alive.
+		std::unique_ptr<QLibrary> module;
+		std::unique_ptr<CPluginProxyImpl> proxy;
+		std::unique_ptr<CFileCommanderPlugin> instance;
+	};
 
-private:
-	std::vector<std::pair<std::unique_ptr<CFileCommanderPlugin>, std::unique_ptr<QLibrary>>> _plugins;
+	CController& _controller; // Outlives the engine: main declares it first
+	std::vector<LoadedPlugin> _plugins;
 };

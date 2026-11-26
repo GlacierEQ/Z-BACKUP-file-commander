@@ -1,9 +1,14 @@
 #include "csettingspageedit.h"
-#include "ui_csettingspageedit.h"
+
 #include "settings.h"
-#include "settings/csettings.h"
+
+
+DISABLE_COMPILER_WARNINGS
+#include "ui_csettingspageedit.h"
 
 #include <QFileDialog>
+#include <QSettings>
+RESTORE_COMPILER_WARNINGS
 
 
 CSettingsPageEdit::CSettingsPageEdit(QWidget *parent) :
@@ -13,7 +18,7 @@ CSettingsPageEdit::CSettingsPageEdit(QWidget *parent) :
 	ui->setupUi(this);
 	connect(ui->_btnEditorBrowse, &QPushButton::clicked, this, &CSettingsPageEdit::browseForEditor);
 
-	ui->_editorNameLine->setText(CSettings().value(KEY_EDITOR_PATH).toString());
+	ui->_editorNameLine->setText(QSettings().value(KEY_EDITOR_PATH).toString());
 }
 
 CSettingsPageEdit::~CSettingsPageEdit()
@@ -23,7 +28,7 @@ CSettingsPageEdit::~CSettingsPageEdit()
 
 void CSettingsPageEdit::acceptSettings()
 {
-	CSettings().setValue(KEY_EDITOR_PATH, ui->_editorNameLine->text());
+	QSettings().setValue(KEY_EDITOR_PATH, ui->_editorNameLine->text());
 }
 
 void CSettingsPageEdit::browseForEditor()

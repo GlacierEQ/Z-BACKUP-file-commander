@@ -1,21 +1,48 @@
 #include "csettingspageinterface.h"
 
+#include "themes/theme.h"
+
 #include "settings.h"
-#include "settings/csettings.h"
+
+
+// Submodule includes
+#include "theme/cthemecontroller.h"
+
 
 DISABLE_COMPILER_WARNINGS
 #include "ui_csettingspageinterface.h"
 
-#include <QButtonGroup>
+#include <QComboBox>
 #include <QFontDialog>
+#include <QSettings>
 #include <QStringBuilder>
-#include <QStyleFactory>
-#include <QStyleHints>
 RESTORE_COMPILER_WARNINGS
 
-inline QString describeFont(const QFont& font)
+static inline QString describeFont(const QFont& font)
 {
 	return font.family() % ", " % QString::number(font.pointSize()) % ", " % font.styleName();
+}
+
+// The scheme combo's items are System, Light, Dark: mapped explicitly, not by the enum's numbering
+static int colorSchemeIndex(Qt::ColorScheme scheme)
+{
+	switch (scheme)
+	{
+	case Qt::ColorScheme::Light: return 1;
+	case Qt::ColorScheme::Dark: return 2;
+	case Qt::ColorScheme::Unknown: break;
+	}
+	return 0;
+}
+
+static Qt::ColorScheme colorSchemeAtIndex(int index)
+{
+	switch (index)
+	{
+	case 1: return Qt::ColorScheme::Light;
+	case 2: return Qt::ColorScheme::Dark;
+	default: return Qt::ColorScheme::Unknown;
+	}
 }
 
 CSettingsPageInterface::CSettingsPageInterface(QWidget *parent) :
@@ -26,69 +53,46 @@ CSettingsPageInterface::CSettingsPageInterface(QWidget *parent) :
 	ui->setupUi(this);
 	_fontDialog->resize(_fontDialog->sizeHint().width(), _fontDialog->sizeHint().height() * 3/2);
 
-	CSettings s;
+	QSettings s;
 
-	QFont font;
-	if (font.fromString(s.value(KEY_INTERFACE_FILE_LIST_FONT, INTERFACE_FILE_LIST_FONT_DEFAULT).toString()))
-		_fontDialog->setCurrentFont(font);
+	_fileListFont = fileListFont();
 
 	updateFontInfoLabel();
+	// A stylesheet change restores the font the label had when first polished
+	connect(&CThemeController::instance(), &CThemeController::themeChanged, this, &CSettingsPageInterface::updateFontInfoLabel);
 
-	ui->_lblCurrentFileListFontDescription->setText(describeFont(_fontDialog->currentFont()));
 	connect(ui->_btnSelectFileListFont, &QPushButton::clicked, this, [this]() {
-		if (_fontDialog->exec() == QDialog::Accepted)
-			updateFontInfoLabel();
-	});
-
-	ui->_cbRespectLastCursorPos->setChecked(s.value(KEY_INTERFACE_RESPECT_LAST_CURSOR_POS, false).toBool());
-	ui->_cbDecoratedFolderIcons->setChecked(s.value(KEY_INTERFACE_SHOW_SPECIAL_FOLDER_ICONS, false).toBool());
-
-	ui->_styleSheetEdit->setPlainText(s.value(KEY_INTERFACE_STYLE_SHEET).toString());
-
-	int currentStyleIndex = -1;
-	for (const QString& style: QStyleFactory::keys())
-	{
-		ui->_cbStyle->addItem(style);
-		if (style.compare(QApplication::style()->name(), Qt::CaseInsensitive) == 0)
-			currentStyleIndex = ui->_cbStyle->count() - 1;
-	}
-	ui->_cbStyle->setCurrentIndex(currentStyleIndex);
-
-	connect(ui->_cbStyle, &QComboBox::textActivated, this, [this](const QString& style) {
-		if (style == QApplication::style()->name())
+		_fontDialog->setCurrentFont(_fileListFont);
+		if (_fontDialog->exec() != QDialog::Accepted)
 			return;
-		QApplication::setStyle(style);
-		_styleChanged = true;
+
+		_fileListFont = _fontDialog->selectedFont();
+		updateFontInfoLabel();
 	});
 
-	QButtonGroup* colorSchemeGroup = new QButtonGroup(this);
-	colorSchemeGroup->addButton(ui->_rbColorSchemeSystem);
-	colorSchemeGroup->addButton(ui->_rbColorSchemeLight);
-	colorSchemeGroup->addButton(ui->_rbColorSchemeDark);
+	ui->_cbRespectLastCursorPos->setChecked(s.value(KEY_INTERFACE_RESPECT_LAST_CURSOR_POS, INTERFACE_RESPECT_LAST_CURSOR_POS_DEFAULT).toBool());
+	ui->_cbDecoratedFolderIcons->setChecked(s.value(KEY_INTERFACE_SHOW_SPECIAL_FOLDER_ICONS, false).toBool());
+	ui->_cbColumnSeparators->setChecked(s.value(KEY_INTERFACE_SHOW_COLUMN_SEPARATORS, INTERFACE_SHOW_COLUMN_SEPARATORS_DEFAULT).toBool());
 
-#if QT_VERSION >= QT_VERSION_CHECK(6,8,0)
-	if (const auto colorScheme = QApplication::styleHints()->colorScheme(); colorScheme == Qt::ColorScheme::Dark)
-		ui->_rbColorSchemeDark->setChecked(true);
-	else if (colorScheme == Qt::ColorScheme::Light)
-		ui->_rbColorSchemeLight->setChecked(true);
-	else
-		ui->_rbColorSchemeSystem->setChecked(true);
+	ui->_colorScheme->setCurrentIndex(colorSchemeIndex(_initialThemeSelection.schemePreference));
+	connect(ui->_colorScheme, &QComboBox::currentIndexChanged, this, [](int index) {
+		CThemeController::instance().setSchemePreference(colorSchemeAtIndex(index));
+	});
 
-	connect(colorSchemeGroup, &QButtonGroup::buttonClicked, this, [this](QAbstractButton* btn) {
-		const auto scheme = static_cast<Qt::ColorScheme>(colorSchemeFromButton(btn));
-		if (auto* styleHints = QApplication::styleHints(); scheme != styleHints->colorScheme())
+	const auto fillThemeSelector = [this](QComboBox* selector, bool dark, const QString& storedName) {
+		for (const Theme& theme : allThemes())
 		{
-			styleHints->setColorScheme(scheme);
-			_colorSchemeChanged = true;
+			if (theme.dark == dark)
+				selector->addItem(theme.name);
 		}
-	});
-#endif
-
-	const auto settingsDialog = dynamic_cast<QDialog*>(parent);
-	connect(settingsDialog, &QDialog::finished, this, [this] {
-		_colorSchemeChanged = false;
-		_styleChanged = false;
-	});
+		// A stored name the list does not hold leaves the first theme current, the one CThemeController::selectedTheme() resolves it to
+		selector->setCurrentText(storedName);
+		connect(selector, &QComboBox::currentTextChanged, this, [dark](const QString& name) {
+			CThemeController::instance().setThemeName(dark, name);
+		});
+	};
+	fillThemeSelector(ui->_lightTheme, false, _initialThemeSelection.lightThemeName);
+	fillThemeSelector(ui->_darkTheme, true, _initialThemeSelection.darkThemeName);
 }
 
 CSettingsPageInterface::~CSettingsPageInterface()
@@ -98,34 +102,22 @@ CSettingsPageInterface::~CSettingsPageInterface()
 
 void CSettingsPageInterface::acceptSettings()
 {
-	CSettings s;
+	QSettings s;
 	s.setValue(KEY_INTERFACE_RESPECT_LAST_CURSOR_POS, ui->_cbRespectLastCursorPos->isChecked());
-	s.setValue(KEY_INTERFACE_FILE_LIST_FONT, _fontDialog->currentFont().toString());
+	// Saved only when changed: an unsaved font keeps following the default
+	if (_fileListFont != fileListFont())
+		s.setValue(KEY_INTERFACE_FILE_LIST_FONT, _fileListFont.toString());
 	s.setValue(KEY_INTERFACE_SHOW_SPECIAL_FOLDER_ICONS, ui->_cbDecoratedFolderIcons->isChecked());
-	s.setValue(KEY_INTERFACE_STYLE_SHEET, ui->_styleSheetEdit->toPlainText());
+	s.setValue(KEY_INTERFACE_SHOW_COLUMN_SEPARATORS, ui->_cbColumnSeparators->isChecked());
+}
 
-	if (const auto styleName = ui->_cbStyle->currentText(); _styleChanged && !styleName.isEmpty())
-		s.setValue(KEY_INTERFACE_STYLE, styleName);
-	if (_colorSchemeChanged)
-		s.setValue(KEY_INTERFACE_COLOR_SCHEME, colorSchemeFromButton(ui->_rbColorSchemeDark->group()->checkedButton()));
+void CSettingsPageInterface::rejectSettings()
+{
+	CThemeController::instance().setSelection(_initialThemeSelection);
 }
 
 void CSettingsPageInterface::updateFontInfoLabel()
 {
-	ui->_lblCurrentFileListFontDescription->setFont(_fontDialog->currentFont());
-	ui->_lblCurrentFileListFontDescription->setText(describeFont(_fontDialog->currentFont()));
-}
-
-int CSettingsPageInterface::colorSchemeFromButton(QAbstractButton* btn)
-{
-#if QT_VERSION >= QT_VERSION_CHECK(6,8,0)
-	if (btn == ui->_rbColorSchemeDark)
-		return static_cast<int>(Qt::ColorScheme::Dark);
-	else if (btn == ui->_rbColorSchemeLight)
-		return static_cast<int>(Qt::ColorScheme::Light);
-	else
-		return static_cast<int>(Qt::ColorScheme::Unknown);
-#else
-	return 0;
-#endif
+	ui->_lblCurrentFileListFontDescription->setFont(_fileListFont);
+	ui->_lblCurrentFileListFontDescription->setText(describeFont(_fileListFont));
 }

@@ -1,21 +1,34 @@
 #include "filesystemhelperfunctions.h"
-#include "cfilesystemobject.h"
 
-#include "qtcore_helpers/qstring_helpers.hpp"
-#include "std_helpers/qt_container_helpers.hpp"
 
+// Submodule includes
 #include "assert/advanced_assert.h"
-#include "container/std_container_helpers.hpp"
-#include "lang/type_traits_fast.hpp"
+#include "directoryscan/thinioqstring.h"
+#include "paths/pathsyntax.h"
+#include "qtcore_helpers/qstring_helpers.hpp"
+
 
 DISABLE_COMPILER_WARNINGS
+#include <QByteArray>
+#include <QDebug>
 #include <QString>
 #include <QStringBuilder>
+#include <QStringList>
 RESTORE_COMPILER_WARNINGS
 
+#ifdef _WIN32
+#include <Windows.h>
+#else
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <wordexp.h>
+#endif
+
 #include <algorithm>
-#include <cmath>
-#include <stdint.h>
+#include <iterator>
+#include <utility>
 
 QString toNativeSeparators(QString path)
 {
@@ -31,224 +44,239 @@ QString toPosixSeparators(QString path)
 #ifdef _WIN32
 	return path.replace(nativeSeparator(), '/');
 #else
-	assert_debug_only(!path.contains('\\'));
-	return path;
+	return path; // A backslash is an ordinary character in a name here, not a separator to convert
 #endif
 }
 
-QString escapedPath(QString path)
+static QString expandEnvironmentVariables(const QString& string)
 {
-	if (!path.contains(' '))
+#ifdef _WIN32
+	if (!string.contains('%'))
+		return string;
+
+	WCHAR source[16384 + 1];
+	WCHAR result[16384 + 1];
+
+	static_assert (sizeof(WCHAR) == 2);
+	const auto length = string.toWCharArray(source);
+	source[length] = 0;
+	if (const auto resultLength = ExpandEnvironmentStringsW(source, result, static_cast<DWORD>(std::size(result))); resultLength > 0)
+		return toPosixSeparators(QString::fromWCharArray(result, (int)resultLength - 1));
+	else
+		return string;
+#else
+	QString result = string;
+	if (result == '~' || result.startsWith(QSL("~/")))
+		result.replace(0, 1, QString::fromUtf8(getenv("HOME")));
+
+	if (result.contains('$'))
+	{
+		wordexp_t words{};
+		// WRDE_NOCMD: a command substitution in the text fails the expansion instead of running
+		// WRDE_UNDEF: an undefined variable fails it too and leaves the text as typed, matching Windows
+		const int status = wordexp(result.toUtf8().constData(), &words, WRDE_NOCMD | WRDE_UNDEF);
+		if (status == 0)
+		{
+			QStringList expandedWords;
+			for (size_t i = 0; i < words.we_wordc; ++i)
+				expandedWords.push_back(QString::fromUtf8(words.we_wordv[i]));
+
+			// Field splitting cut the text at its blanks: a run of blanks comes back as one space
+			result = expandedWords.join(' ');
+		}
+
+		// Only these two results leave memory to free
+		if (status == 0 || status == WRDE_NOSPACE)
+			wordfree(&words);
+	}
+
+	return result;
+#endif
+}
+
+QString resolveUserPath(const QString& text, const QString& baseDir)
+{
+	assert_r(absoluteRootLength(baseDir) > 0);
+
+	QString path = expandEnvironmentVariables(text);
+	if (path.isEmpty())
+		return {};
+
+#ifdef _WIN32
+	path.replace('\\', '/');
+	const char16_t driveLetter = path[0].toUpper().unicode();
+	if (path.size() >= 2 && driveLetter >= u'A' && driveLetter <= u'Z' && path[1] == ':' && (path.size() == 2 || path[2] != '/'))
+		path.insert(2, '/'); // Not the drive's process-wide current directory
+	else if (path.startsWith(QSL("//")) && absoluteRootLength(path) == 0)
+		return {};
+	else if (path.startsWith('/') && !path.startsWith(QSL("//")))
+	{
+		QStringView baseRoot = QStringView{ baseDir }.first(absoluteRootLength(baseDir));
+		if (baseRoot.endsWith('/'))
+			baseRoot.chop(1);
+		path.prepend(baseRoot);
+	}
+#endif
+
+	if (absoluteRootLength(path) == 0)
+		path = baseDir % '/' % path;
+
+	return normalizedAbsolutePath(path);
+}
+
+QString deepestCommonFolder(const std::vector<QStringView>& folders)
+{
+	if (folders.empty())
+		return {};
+
+	QString common = folders.front().toString();
+	for (const QStringView folder : folders)
+	{
+		while (!folder.startsWith(common))
+		{
+			// Never above a root: two drives or two network shares have no common folder
+			if (isRootPath(common))
+				return {};
+
+			common.truncate(common.lastIndexOf('/', -2) + 1);
+		}
+	}
+
+	return common;
+}
+
+// Unicode letters and digits are never special to a shell, so paths in any script stay unquoted.
+static bool isSafeUnquoted(const QChar c) noexcept
+{
+	if (c.isLetterOrNumber())
+		return true;
+
+	switch (c.unicode())
+	{
+	case '.': case '_': case '-': case '+': case '@': case '/':
+#ifdef _WIN32
+	case '\\': case ':':
+#endif
+		return true;
+	default:
+		return false;
+	}
+}
+
+QString shellQuotedPath(QString path)
+{
+	path = withoutTrailingSeparator(std::move(path));
+
+	if (std::all_of(path.begin(), path.end(), isSafeUnquoted))
 		return path;
 
 #ifdef _WIN32
-	static constexpr char quoteCharacter = '\"';
+	assert_and_return_r(!path.contains('\"'), path); // Illegal in a Windows path, so the caller quoted this already
+	return '\"' % path % '\"';
 #else
-	static constexpr char quoteCharacter = '\'';
+	path.replace('\'', QSL("'\\''")); // Single quotes protect every other character; a single quote must be closed out, escaped, then reopened
+	return '\'' % path % '\'';
 #endif
-
-	assert_debug_only(!path.endsWith(nativeSeparator()));
-	assert_and_return_r(!path.startsWith(quoteCharacter), path); // Already escaped!
-	path.reserve(path.size() + 2);
-	path.prepend(quoteCharacter).append(quoteCharacter);
-	return path;
 }
 
-QString cleanPath(QString path)
+std::optional<QStringList> splitShellWords(const QString& text)
 {
-	return path.replace(QStringLiteral(R"(\\)"), QStringLiteral(R"(\)")).replace(QStringLiteral("//"), QStringLiteral("/"));
-}
+	QStringList words;
+	QString word;
+	bool inWord = false; // Set by a quote too: '' is an empty word
+	enum class Quote { None, Single, Double } quote = Quote::None;
 
-QString fileSizeToString(uint64_t size, const char maxUnit, const QString& spacer, int significantPlaces)
-{
-	static constexpr uint64_t KB = 1024ULL;
-	static constexpr uint64_t MB = 1024ULL * KB;
-	static constexpr uint64_t GB = 1024ULL * MB;
-	static constexpr uint64_t TB = 1024ULL * GB;
-	static constexpr uint64_t PB = 1024ULL * TB;
-	static constexpr uint64_t EB = 1024ULL * PB;
-
-	struct Unit { uint64_t threshold; const char* label; };
-	static constexpr Unit units[]{
-		{ EB, "EiB" },
-		{ PB, "PiB" },
-		{ TB, "TiB" },
-		{ GB, "GiB" },
-		{ MB, "MiB" },
-		{ KB, "KiB" },
-		{ 0ULL, "B" }
-	};
-
-	const char maxUnitUpper = static_cast<char>(std::toupper(static_cast<unsigned char>(maxUnit)));
-
-	const uint64_t maxUnitSize = [maxUnitUpper]() -> uint64_t {
-		if (maxUnitUpper == 'B')
-			return 0ULL; // bytes-only sentinel
-		for (const auto& u : units) {
-			if (u.label[0] == maxUnitUpper)
-				return u.threshold;
-		}
-		return uint64_max;
-	}();
-
-	// First pass: try to satisfy significantPlaces (if non-zero)
-	const Unit* chosen = nullptr;
-	if (significantPlaces > 0)
+	for (qsizetype i = 0; i < text.size(); ++i)
 	{
-		// iterate from smallest to largest unit
-		for (int i = std::size(units) - 1; i >= 0; --i)
+		const QChar c = text[i];
+		if (quote == Quote::Single)
 		{
-			const auto& u = units[i];
-
-			if (maxUnitSize < u.threshold)
-				continue;
-
-			if (u.threshold != 0ULL)
-			{
-				if (size < u.threshold)
-					continue;
-			}
-
-			const uint64_t whole = (u.threshold == 0ULL) ? size : (size / u.threshold);
-
-			int digits = 1;
-			for (uint64_t tmp = whole; tmp >= 10; tmp /= 10, ++digits) {}
-
-			if (digits <= significantPlaces)
-			{
-				chosen = &u;
-				break; // smallest unit that fits
-			}
+			if (c == '\'')
+				quote = Quote::None;
+			else
+				word += c;
 		}
-	}
-
-	// Fallback: only use the unit threshold if none was chosen above (or significantPlaces == 0)
-	if (!chosen)
-	{
-		for (const auto& u : units)
+		else if (c == '\\')
 		{
-			if (maxUnitSize < u.threshold)
-				continue;
-			if (u.threshold == 0ULL || size >= u.threshold)
-			{
-				chosen = &u;
-				break;
-			}
+			if (++i == text.size())
+				return std::nullopt;
+
+			const QChar escaped = text[i];
+			if (escaped == '\n')
+				continue; // Line continuation
+
+			// Inside double quotes a backslash escapes only these, and is literal before anything else
+			static constexpr QStringView escapableInDoubleQuotes = u"$`\"\\";
+			if (quote == Quote::Double && !escapableInDoubleQuotes.contains(escaped))
+				word += '\\';
+
+			word += escaped;
+			inWord = true;
 		}
-	}
-
-	// Safety: if still not chosen (shouldn't happen), use bytes
-	if (!chosen)
-	{
-		chosen = &units[6]; // bytes entry
-	}
-
-	// Build numeric string separately so we can insert the spacer into the whole part only
-	QString numeric;
-	if (chosen->threshold == 0ULL)
-	{
-		numeric = QString::number(size);
-	}
-	else
-	{
-		double n = static_cast<double>(size) / static_cast<double>(chosen->threshold);
-		numeric = QString::number(n, 'f', 1);
-	}
-
-	// Insert thousands spacer into whole part only
-	if (!spacer.isEmpty())
-	{
-		const qsizetype dotPos = numeric.indexOf('.');
-		const qsizetype wholeLen = (dotPos == -1) ? numeric.size() : dotPos;
-		for (qsizetype pos = wholeLen - 3; pos > 0; pos -= 3)
-			numeric.insert(pos, spacer);
-	}
-
-	QString result;
-	if (chosen->threshold == 0ULL)
-	{
-		result = QStringLiteral("%1 B").arg(numeric);
-	}
-	else
-	{
-		result = QStringLiteral("%1 %2").arg(numeric, QString::fromLatin1(chosen->label));
-	}
-
-	return result;
-}
-
-std::vector<QString> pathComponents(const QString &path)
-{
-#ifndef _WIN32
-	assert_debug_only(!path.contains('\\') && !path.contains("//"));
-#else
-	// This could be a network path
-	assert_debug_only(!path.contains('\\') && path.lastIndexOf(QSL("//")) <= 0);
-#endif // !_WIN32
-	auto components = path.split('/', Qt::KeepEmptyParts);
-	if (components.empty())
-		return { path };
-
-	if (components.front().isEmpty())
-		components.front() = '/';
-
-	if (components.back().isEmpty())
-		components.pop_back();
-
-	return to_vector(std::move(components));
-}
-
-// Returns true if this object is a child of parent, either direct or indirect
-QString longestCommonRootPath(const QString &pathA, const QString &pathB)
-{
-	if (pathA.compare(pathB, caseSensitiveFilesystem() ? Qt::CaseSensitive : Qt::CaseInsensitive) == 0)
-		return pathA; // Full match
-
-	const auto hierarchyA = pathComponents(pathA);
-	const auto hierarchyB = pathComponents(pathB);
-
-	const auto mismatch = std::mismatch(cbegin_to_end(hierarchyA), cbegin_to_end(hierarchyB), [](const QString& left, const QString& right){
-		return left.compare(right, caseSensitiveFilesystem() ? Qt::CaseSensitive : Qt::CaseInsensitive) == 0;
-	});
-
-	if (mismatch.first == hierarchyA.cbegin() || mismatch.second == hierarchyB.cbegin())
-		return {}; // No common prefix
-
-	// Sanity check
-	assert_debug_only(std::distance(mismatch.first, hierarchyA.cbegin()) == std::distance(mismatch.second, hierarchyB.cbegin()) && std::distance(mismatch.first, hierarchyA.cbegin()) <= pathA.size());
-
-	QString result;
-	for (auto it = hierarchyA.cbegin(); it != mismatch.first; ++it)
-	{
-		result += *it;
-		if (*it != '/')
-			result += '/';
+		else if (quote == Quote::Double)
+		{
+			if (c == '\"')
+				quote = Quote::None;
+			else
+				word += c;
+		}
+		else if (c == '\'' || c == '\"')
+		{
+			quote = c == '\'' ? Quote::Single : Quote::Double;
+			inWord = true;
+		}
+		else if (c == ' ' || c == '\t' || c == '\n')
+		{
+			if (inWord)
+				words.push_back(std::exchange(word, {}));
+			inWord = false;
+		}
 		else
-			assert_debug_only(it->endsWith('/'));
+		{
+			word += c;
+			inWord = true;
+		}
 	}
 
-	return result;
+	if (quote != Quote::None)
+		return std::nullopt;
+
+	if (inWord)
+		words.push_back(std::move(word));
+
+	return words;
 }
 
-// Returns true if this object is a child of parent, either direct or indirect
-QString longestCommonRootPath(const CFileSystemObject &object1, const CFileSystemObject &object2)
+#ifndef _WIN32
+std::optional<uint64_t> deviceIdForPath(const QString& fullPath)
 {
-	if (!object1.isValid() || !object2.isValid())
-		return {};
-
+	// stat() only succeeds on an existing path. If this path doesn't exist yet (e.g. a copy/move destination that will be
+	// created), walk up to the nearest existing ancestor: the path will be created on that same device / filesystem.
+	QByteArray path = fullPath.toUtf8();
+	struct stat info;
+	while (!path.isEmpty())
 	{
-		auto longestCommonRoot = longestCommonRootPath(object1.fullAbsolutePath(), object2.fullAbsolutePath());
-		if (!longestCommonRoot.isEmpty())
-			return longestCommonRoot;
+		if (stat(path.constData(), &info) == 0)
+		{
+			return static_cast<uint64_t>(info.st_dev);
+		}
+
+		if (errno != ENOENT)
+		{
+			qInfo() << __FUNCTION__ << "Failed to query device ID for" << fullPath << strerror(errno);
+			break;
+		}
+
+		if (path == "/")
+			break; // Reached the filesystem root and even it doesn't stat - give up
+
+		const auto lastSlash = path.lastIndexOf('/');
+		if (lastSlash < 0)
+			break; // No parent component left (shouldn't happen for an absolute path)
+
+		path.truncate(lastSlash == 0 ? 1 : lastSlash); // Keep the leading '/' when the parent is the root itself
 	}
 
-	if (!object1.isSymLink() && !object2.isSymLink())
-		return {};
-
-	const auto resolvedLink1 = object1.isSymLink() ? object1.symLinkTarget() : object1.fullAbsolutePath();
-	const auto resolvedLink2 = object2.isSymLink() ? object2.symLinkTarget() : object2.fullAbsolutePath();
-
-	assert_and_return_r(!resolvedLink1.isEmpty() && !resolvedLink2.isEmpty(), {});
-	auto longestCommonRootResolved = longestCommonRootPath(resolvedLink1, resolvedLink2);
-	return longestCommonRootResolved;
+	return {};
 }
+#endif

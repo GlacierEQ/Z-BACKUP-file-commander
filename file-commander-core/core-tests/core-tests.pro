@@ -1,9 +1,48 @@
 TEMPLATE = subdirs
 
-SUBDIRS = operationperformer filesystemobject filesystemobject-high-level filecomparator
-SUBDIRS += qtutils cpputils cpp-template-utils test-utils thin_io
+SUBDIRS = fileoperations fileoperationsui foldercomparison filesystemobject filesystemobject-high-level panel controller filesearchengine batchrename filecomparator userprograms filesystemhelpers shell fileoperationlaunch xdgapplications
+SUBDIRS += qtutils cpputils cpp-template-utils catch2-runner test-utils thin_io
+
+# The file-operation suites live with their module.
+fileoperations.subdir = ../../file-operations/tests/fileoperations
+fileoperationsui.subdir = ../../file-operations/tests/fileoperationsui
+foldercomparison.subdir = ../../file-operations/tests/foldercomparison
+test-utils.subdir = ../../file-operations/test-utils
+
+SUBDIRS += fileoperations-lib fileoperations-testhooks-lib fileoperationsui-lib
+fileoperations-lib.subdir = ../../file-operations/libraries/fileoperations
+fileoperations-testhooks-lib.subdir = ../../file-operations/libraries/fileoperations-testhooks
+fileoperationsui-lib.subdir = ../../file-operations/libraries/fileoperationsui
+
+SUBDIRS += core
+core.file = ../file-commander-core.pro
+
+# The automated GUI-component tests live with the UI sources but build and run with the test suite.
+SUBDIRS += gui-fileoperations
+gui-fileoperations.subdir = ../../qt-app/gui-tests/fileoperations
+gui-fileoperations.depends = core fileoperations-testhooks-lib fileoperationsui-lib qtutils cpputils thin_io catch2-runner
+
+SUBDIRS += gui-filelist
+gui-filelist.subdir = ../../qt-app/gui-tests/filelist
+gui-filelist.depends = core fileoperations-lib qtutils cpputils thin_io catch2-runner
+
+SUBDIRS += csvviewer
+csvviewer.subdir = ../../plugins/viewer/csvviewer/tests
+csvviewer.depends = cpputils catch2-runner
+
+# The terminal UI suite drives fcterm in a pseudo-terminal, so fcterm builds with the suites
+SUBDIRS += tvision fcterm tui
+tvision.subdir = ../../tui/tvision
+fcterm.subdir = ../../tui/app
+fcterm.depends = tvision core fileoperations-lib thin_io cpputils
+tui.subdir = ../../tui/tests
+tui.depends = fcterm catch2-runner
+
+# Built with the suites so they cannot rot, but never run by the test scripts: see doc/testing.md, "Listing benchmark" and "File list map benchmark".
+SUBDIRS += listing-benchmark filelist-hashmap-benchmark filestatistics-benchmark
 
 cpp-template-utils.subdir = ../../cpp-template-utils
+catch2-runner.subdir = ../../cpp-template-utils/3rdparty/catch2
 cpputils.subdir = ../../cpputils
 thin_io.subdir = ../../thin_io
 
@@ -12,7 +51,22 @@ qtutils.depends = cpputils
 
 test-utils.depends = qtutils
 
-operationperformer.depends = test-utils thin_io
-filesystemobject.depends = qtutils
-filesystemobject-high-level.depends = qtutils
-filecomparator.depends = cpputils test-utils
+# Every one of these links a file-operation library, and thin_io with it.
+fileoperations.depends = fileoperations-testhooks-lib test-utils thin_io catch2-runner
+filesystemobject.depends = core fileoperations-lib qtutils thin_io catch2-runner
+filesystemobject-high-level.depends = core fileoperations-lib qtutils thin_io catch2-runner
+fileoperationsui.depends = fileoperations-testhooks-lib fileoperationsui-lib qtutils cpputils thin_io catch2-runner
+foldercomparison.depends = fileoperations-lib cpputils test-utils thin_io catch2-runner
+panel.depends = core fileoperations-lib cpputils test-utils thin_io catch2-runner
+controller.depends = core fileoperations-lib cpputils test-utils thin_io catch2-runner
+filesearchengine.depends = core fileoperations-lib cpputils test-utils thin_io catch2-runner
+batchrename.depends = core fileoperations-lib qtutils cpputils test-utils thin_io catch2-runner
+filecomparator.depends = core fileoperations-lib qtutils cpputils thin_io catch2-runner
+userprograms.depends = core fileoperations-lib qtutils thin_io catch2-runner
+filesystemhelpers.depends = core fileoperations-lib qtutils thin_io catch2-runner
+fileoperationlaunch.depends = core fileoperations-lib qtutils thin_io catch2-runner
+shell.depends = core fileoperations-lib qtutils thin_io catch2-runner
+xdgapplications.depends = core fileoperations-lib qtutils thin_io catch2-runner
+listing-benchmark.depends = core fileoperations-lib qtutils thin_io
+filelist-hashmap-benchmark.depends = core fileoperations-lib qtutils thin_io
+filestatistics-benchmark.depends = core fileoperations-lib qtutils thin_io

@@ -1,25 +1,23 @@
 #pragma once
+
 #include "cfilesystemobject.h"
 #include "detail/file_list_hashmap.h"
+
 
 DISABLE_COMPILER_WARNINGS
 #include <QIcon>
 RESTORE_COMPILER_WARNINGS
 
-#include <array>
+#include <cstddef>
 #include <functional>
+#include <utility>
 #include <vector>
-
-
-struct PanelState {
-	FileListHashMap panelContents;
-	std::vector<qulonglong/*hash*/>                 selectedItemsHashes;
-	qulonglong                                      currentItemHash = 0;
-	QString                                         currentFolder;
-};
 
 enum PanelPosition : int {PluginLeftPanel, PluginRightPanel, PluginUnknownPanel};
 
+// A plugin's only interface to the application. One instance per plugin, owned by CPluginEngine; CPluginProxyImpl implements it.
+// Must stay purely virtual: a plugin links its own copy of the core, so a non-virtual call would run that copy on the application's objects.
+// Queries answer nothing once the controller has shut down, since the panels are gone by then.
 class CPluginProxy
 {
 public:
@@ -34,42 +32,44 @@ public:
 		std::vector<MenuTree> children;
 	};
 
-	explicit CPluginProxy(std::function<void (std::function<void ()>)> execOnUiThreadImplementation);
+	CPluginProxy(const CPluginProxy&) = delete;
+	CPluginProxy& operator=(const CPluginProxy&) = delete;
 
-	using CreateToolMenuEntryImplementationType = std::function<void(const std::vector<CPluginProxy::MenuTree>&)>;
+// Commands menu entries. Only calls from proxySet() take effect: the app builds the menu once all plugins have loaded.
+	virtual void createToolMenuEntries(const std::vector<MenuTree>& menuTrees) = 0;
+	virtual void createToolMenuEntries(const MenuTree& menuTree) = 0;
 
-// Proxy initialization (by core / UI)
-	void setToolMenuEntryCreatorImplementation(const CreateToolMenuEntryImplementationType& implementation);
+// Contents of the panel the user is looking at
+	// Fires for each side that already has a listing when you subscribe, and on every change afterwards, so a
+	// subscription to an idle panel still receives its contents. Never fires between a navigation and its listing,
+	// so folder and contents always agree. Main thread only; the contents are only valid for the duration of the
+	// call, and the panel cannot refresh until it returns - copy what you need and get out. Subscription changes
+	// made by a listener apply after the current delivery batch.
+	using PanelContentsListener = std::function<void(PanelPosition panel, const QString& folder, const FileListHashMap& contents)>;
+	virtual void subscribeToPanelContents(PanelContentsListener listener) = 0;
+	virtual void unsubscribeFromPanelContents() = 0;
 
-// UI access for plugins; every plugin is only supposed to call this method once
-	void createToolMenuEntries(const std::vector<MenuTree>& menuTrees);
-	void createToolMenuEntries(const MenuTree& menuTree);
+// Visible panel state
+	[[nodiscard]] virtual PanelPosition currentPanel() const = 0;
+	[[nodiscard]] virtual PanelPosition otherPanel() const = 0;
+	[[nodiscard]] virtual QString currentFolderPathForPanel(PanelPosition panel) const = 0;
+	[[nodiscard]] virtual QString currentItemPathForPanel(PanelPosition panel) const = 0;
+	[[nodiscard]] virtual CFileSystemObject currentItemForPanel(PanelPosition panel) const = 0;
+	// Empty when nothing is selected: the item under the cursor comes from currentItemForPanel()
+	[[nodiscard]] virtual std::vector<qulonglong> selectedItemsForPanel(PanelPosition panel) const = 0;
 
-// Events and data updates from the core
-	void panelContentsChanged(PanelPosition panel, const QString& folder, const FileListHashMap& contents);
+	[[nodiscard]] virtual CFileSystemObject currentItem() const = 0;
+	[[nodiscard]] virtual QString currentItemPath() const = 0;
 
-// Events and data updates from UI
-	void selectionChanged(PanelPosition panel, const std::vector<qulonglong/*hash*/>& selectedItemsHashes);
-	void currentItemChanged(PanelPosition panel, qulonglong currentItemHash);
-	void currentPanelChanged(PanelPosition panel);
+// Threading
+	virtual void execOnUiThread(const std::function<void()>& code) = 0;
+	// Background work on the application's shared pool. Every task carries this proxy's tag, and destroying the
+	// proxy retires the tag, so no task outlives the plugin that queued it.
+	virtual void enqueue(std::function<void()> task) = 0;
+	// Returns only once every index has been processed, which is why it needs no tag of its own.
+	virtual void parallelFor(size_t count, const std::function<void(size_t)>& fn) = 0;
 
-	[[nodiscard]] PanelPosition currentPanel() const;
-	[[nodiscard]] PanelPosition otherPanel() const;
-
-	[[nodiscard]] PanelState& panelState(PanelPosition panel);
-	[[nodiscard]] const PanelState& panelState(PanelPosition panel) const;
-	[[nodiscard]] QString currentFolderPathForPanel(PanelPosition panel) const;
-	[[nodiscard]] QString currentItemPathForPanel(PanelPosition panel) const;
-	[[nodiscard]] const CFileSystemObject& currentItemForPanel(PanelPosition panel) const;
-
-	[[nodiscard]] const CFileSystemObject& currentItem() const;
-	[[nodiscard]] QString currentItemPath() const;
-
-	void execOnUiThread(const std::function<void()>& code);
-
-private:
-	CreateToolMenuEntryImplementationType _createToolMenuEntryImplementation;
-	std::array<PanelState, 2> _panelState;
-	std::function<void(std::function<void()>)> _execOnUiThreadImplementation;
-	PanelPosition                       _currentPanel = PluginUnknownPanel;
+protected:
+	CPluginProxy() noexcept = default;
+	virtual ~CPluginProxy() = default;
 };

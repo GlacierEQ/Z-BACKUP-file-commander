@@ -1,32 +1,37 @@
 TEMPLATE = app
+TARGET   = filecomparator_test
 CONFIG += console
-TARGET = filecomparator_test
 
 include(../../config.pri)
 
+# global.pri's LTO removed: only tests with benchmarks use LTO
+# MSVC keeps /GL and /LTCG: linking the /GL-built qtutils, cpputils and thin_io forces LTCG
+QMAKE_CFLAGS   -= -flto=auto -ffat-lto-objects -flto=thin
+QMAKE_CXXFLAGS -= -flto=auto -ffat-lto-objects -flto=thin
+QMAKE_LFLAGS   -= -flto=auto -flto=thin
+
 DESTDIR  = ../../../bin/$${OUTPUT_DIR}
-DESTDIR_NOARCH  = ../../../bin/$${OUTPUT_DIR_NOARCH}
 OBJECTS_DIR = ../../../build/$${OUTPUT_DIR}/$${TARGET}
 MOC_DIR     = ../../../build/$${OUTPUT_DIR}/$${TARGET}
 UI_DIR      = ../../../build/$${OUTPUT_DIR}/$${TARGET}
 RCC_DIR     = ../../../build/$${OUTPUT_DIR}/$${TARGET}
 
-mac*|linux*|freebsd{
-	PRE_TARGETDEPS += $${DESTDIR_NOARCH}/libcpputils.a $${DESTDIR}/libtest_utils.a
-}
+LIBS += -L$${DESTDIR} -lqtutils -lcpputils
+include(../../../cpp-template-utils/3rdparty/catch2/catch2.pri)
 
-for (included_item, INCLUDEPATH): INCLUDEPATH += ../../$${included_item}
+mac*|linux*|freebsd{
+	PRE_TARGETDEPS += $${DESTDIR}/libqtutils.a $${DESTDIR}/libcpputils.a
+}
 
 INCLUDEPATH += \
 	../../src/ \
-	../test-utils/src/
+	../common/
 
-LIBS += -L$${DESTDIR} -L$${DESTDIR_NOARCH} -lcpputils -ltest_utils
+include(../../core.pri)
 
 SOURCES += \
-	filecomparator_test.cpp \
-	../../src/filecomparator/cfilecomparator.cpp
+	main.cpp \
+	filecomparatortests.cpp
 
 HEADERS += \
-	../../src/filecomparator/cfilecomparator.h
-
+	../common/temptree.h

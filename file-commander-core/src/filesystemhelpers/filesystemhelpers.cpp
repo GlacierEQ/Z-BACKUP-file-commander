@@ -1,15 +1,12 @@
 #include "filesystemhelpers.hpp"
-#include "../filesystemhelperfunctions.h"
 
-#include "qtcore_helpers/qstring_helpers.hpp"
-
+// Submodule includes
 #include "assert/advanced_assert.h"
 #include "compiler/compiler_warnings_control.h"
 
+
 DISABLE_COMPILER_WARNINGS
 #include <QFile>
-#include <QRegularExpression>
-#include <QStringBuilder>
 #include <QStringList>
 RESTORE_COMPILER_WARNINGS
 
@@ -17,7 +14,6 @@ RESTORE_COMPILER_WARNINGS
 #include <Windows.h>
 #else
 #include <stdlib.h>
-#include <unistd.h> // access()
 #endif
 
 // If the command exists, returns its path: either the argument as is if exists (absolute, or in the working dir),
@@ -54,58 +50,4 @@ QString FileSystemHelpers::resolvePath(const QString &command)
 	}
 
 	return {};
-}
-
-// Removes any CR/LF characters. If there are any other symbols not supported in the current file system's paths, such characters are replaced with '_' (underscore).
-QString FileSystemHelpers::trimUnsupportedSymbols(QString path)
-{
-	static const QRegularExpression regex(QSL("[\\x{1}-\\x{1F}]+"));
-	path.remove(regex);
-
-#ifdef _WIN32
-	if (path.count(':') > 1)
-		path = path.mid(path.indexOf(':') + 1).replace(':', '_');
-#endif
-
-	return path;
-}
-
-bool FileSystemHelpers::pathIsAccessible(const QString& path)
-{
-#ifdef _WIN32
-	QString pathWithMask = toNativeSeparators(path);
-	if (pathWithMask.endsWith('\\'))
-		pathWithMask = R"(\\?\)" % pathWithMask % '*';
-	else
-		pathWithMask = R"(\\?\)" % pathWithMask % "\\*";
-
-	wchar_t wPath[32768];
-	const auto nCharacters = pathWithMask.toWCharArray(wPath);
-	wPath[nCharacters] = 0;
-
-	WIN32_FIND_DATAW fileData;
-	const HANDLE hFind = ::FindFirstFileExW(wPath, FindExInfoBasic, &fileData, FindExSearchNameMatch, nullptr, 0);
-	if (hFind == INVALID_HANDLE_VALUE)
-	{
-		const auto err = GetLastError();
-
-		// ERROR_FILE_NOT_FOUND (2) means "no files in the specified folder", ERROR_PATH_NOT_FOUND (3) - "no such folder"
-		return err == ERROR_FILE_NOT_FOUND ? true : false;
-	}
-
-	::FindClose(hFind);
-	return true;
-#else // not _WIN32
-	return ::access(path.toLocal8Bit().constData(), R_OK) == 0;
-
-	// Alternative method:
-
-	//DIR* dir = opendir(path.data());
-
-	//if (dir == nullptr)
-	//	return false;
-
-	//closedir(dir);
-	//return true;
-#endif
 }

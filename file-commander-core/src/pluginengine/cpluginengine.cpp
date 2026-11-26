@@ -1,23 +1,34 @@
 #include "cpluginengine.h"
-#include "ccontroller.h"
+#include "cpluginproxyimpl.h"
+
 #include "plugininterface/cfilecommanderviewerplugin.h"
-#include "plugininterface/cpluginproxy.h"
+
+
+// Submodule includes
+#include "assert/advanced_assert.h"
+
 
 DISABLE_COMPILER_WARNINGS
-#include <QApplication>
+#include <QCoreApplication>
 #include <QDebug>
 #include <QDir>
 #include <QLibrary>
 #include <QMimeDatabase>
 RESTORE_COMPILER_WARNINGS
 
-CPluginEngine::CPluginEngine() = default;
+CPluginEngine::CPluginEngine(CController& controller) noexcept : _controller(controller) {}
 CPluginEngine::~CPluginEngine() = default;
 
-CPluginEngine& CPluginEngine::get()
+CPluginEngine::LoadedPlugin::LoadedPlugin(std::unique_ptr<QLibrary> module_, std::unique_ptr<CPluginProxyImpl> proxy_,
+	std::unique_ptr<CFileCommanderPlugin> instance_) noexcept :
+	module(std::move(module_)), proxy(std::move(proxy_)), instance(std::move(instance_))
 {
-	static CPluginEngine engine;
-	return engine;
+}
+
+CPluginEngine::LoadedPlugin::~LoadedPlugin()
+{
+	proxy.reset();
+	instance.reset();
 }
 
 void CPluginEngine::loadPlugins()
@@ -27,11 +38,11 @@ void CPluginEngine::loadPlugins()
 #elif defined __linux__ || defined __FreeBSD__
 	const QString pluginExtension = QStringLiteral(".so");
 #elif defined __APPLE__
-	const QString pluginExtension = QStringLiteral(".1.0.0.dylib");
+	const QString pluginExtension = QStringLiteral(".1.dylib"); // The name qt-app.pro copies plugins into the bundle under
 #else
 #error
 #endif
-	QDir fileCommanderDir(qApp->applicationDirPath());
+	QDir fileCommanderDir(QCoreApplication::applicationDirPath());
 
 	const auto pluginPaths(fileCommanderDir.entryInfoList(QStringList{"*plugin_*" + pluginExtension + "*"}, QDir::Files | QDir::NoDotAndDotDot));
 	for (const QFileInfo& path: pluginPaths)
@@ -41,108 +52,110 @@ void CPluginEngine::loadPlugins()
 
 		const auto absolutePath = path.absoluteFilePath();
 		auto pluginModule = std::make_unique<QLibrary>(absolutePath);
-		auto createFunc = reinterpret_cast<decltype(createPlugin)*>(pluginModule->resolve("createPlugin"));
-		if (createFunc)
+
+		const auto interfaceVersionFunc = reinterpret_cast<decltype(pluginInterfaceVersion)*>(pluginModule->resolve("pluginInterfaceVersion"));
+		if (!interfaceVersionFunc)
 		{
-			CFileCommanderPlugin * plugin = createFunc();
-			if (plugin)
-			{
-				plugin->setProxy(&CController::get().pluginProxy());
-				qInfo().noquote() << QStringLiteral("Loaded plugin \"%1\" (%2)").arg(plugin->name(), absolutePath);
-				_plugins.emplace_back(std::unique_ptr<CFileCommanderPlugin>(plugin), std::move(pluginModule));
-			}
+			qWarning().noquote() << QStringLiteral("Skipping %1: exports no pluginInterfaceVersion, so it predates the version check").arg(absolutePath);
+			continue;
 		}
+
+		if (const uint32_t pluginVersion = interfaceVersionFunc(); pluginVersion != PLUGIN_INTERFACE_VERSION)
+		{
+			qWarning().noquote() << QStringLiteral("Skipping %1: plugin interface version %2, this build requires %3").arg(absolutePath).arg(pluginVersion).arg(PLUGIN_INTERFACE_VERSION);
+			continue;
+		}
+
+		const auto createFunc = reinterpret_cast<decltype(createPlugin)*>(pluginModule->resolve("createPlugin"));
+		if (!createFunc)
+		{
+			qWarning().noquote() << QStringLiteral("Skipping %1: exports no createPlugin").arg(absolutePath);
+			continue;
+		}
+
+		auto plugin = std::unique_ptr<CFileCommanderPlugin>{createFunc()};
+		if (!plugin)
+		{
+			qWarning().noquote() << QStringLiteral("Skipping %1: createPlugin returned nothing").arg(absolutePath);
+			continue;
+		}
+
+		auto proxy = std::make_unique<CPluginProxyImpl>(_controller);
+		plugin->setProxy(proxy.get()); // Runs the plugin's proxySet(), so the proxy must be complete by now
+		qInfo().noquote() << QStringLiteral("Loaded plugin \"%1\" (%2)").arg(plugin->name(), absolutePath);
+		_plugins.emplace_back(std::move(pluginModule), std::move(proxy), std::move(plugin));
 	}
 }
 
-std::vector<QString> CPluginEngine::activePluginNames()
+std::vector<CPluginEngine::PluginInfo> CPluginEngine::activePluginInfo() const
 {
-	std::vector<QString> names;
+	std::vector<PluginInfo> info;
+	info.reserve(_plugins.size());
 	for (const auto& plugin: _plugins)
 	{
-		assert_r(plugin.first.get());
-		names.push_back(plugin.first->name());
+		assert_r(plugin.instance);
+		info.push_back({ plugin.instance->name(), plugin.instance->description(), plugin.instance->type() });
 	}
 
-	return names;
+	return info;
 }
 
-void CPluginEngine::onPanelContentsChanged(Panel p, FileListRefreshCause /*operation*/)
+std::vector<std::vector<CPluginProxy::MenuTree>> CPluginEngine::toolMenuEntries() const
 {
-	CController& controller = CController::get();
-
-	auto& proxy = CController::get().pluginProxy();
-	// TODO: copying all the data on every refresh, do we need this??
-	proxy.panelContentsChanged(pluginPanelEnumFromCorePanelEnum(p), controller.panel(p).currentDirPathPosix(), controller.panel(p).list());
-}
-
-void CPluginEngine::selectionChanged(Panel p, const std::vector<qulonglong>& selectedItemsHashes)
-{
-	auto& proxy = CController::get().pluginProxy();
-	proxy.selectionChanged(pluginPanelEnumFromCorePanelEnum(p), selectedItemsHashes);
-}
-
-void CPluginEngine::currentItemChanged(Panel p, qulonglong currentItemHash)
-{
-	auto& proxy = CController::get().pluginProxy();
-	proxy.currentItemChanged(pluginPanelEnumFromCorePanelEnum(p), currentItemHash);
-}
-
-void CPluginEngine::currentPanelChanged(Panel p)
-{
-	auto& proxy = CController::get().pluginProxy();
-	proxy.currentPanelChanged(pluginPanelEnumFromCorePanelEnum(p));
-}
-
-void CPluginEngine::viewCurrentFile()
-{
-	auto* viewerWindow = createViewerWindowForCurrentFile().release();
-	if (viewerWindow)
+	std::vector<std::vector<CPluginProxy::MenuTree>> entries;
+	for (const auto& plugin: _plugins)
 	{
-		viewerWindow->setAutoDeleteOnClose(true);
-		viewerWindow->showNormal();
-		viewerWindow->activateWindow();
-		viewerWindow->raise();
+		if (!plugin.proxy->toolMenuEntries().empty())
+			entries.push_back(plugin.proxy->toolMenuEntries());
 	}
+
+	return entries;
 }
 
-CFileCommanderViewerPlugin::WindowPtr<CPluginWindow> CPluginEngine::createViewerWindowForCurrentFile()
+CFileCommanderViewerPlugin* CPluginEngine::viewerForFile(const QString& path, const QString& requiredCategory) const
 {
-	auto* viewer = viewerForCurrentFile();
-	if (!viewer)
-		return {};
-
-	return viewer->viewFile(CController::get().pluginProxy().currentItemPath());
-}
-
-PanelPosition CPluginEngine::pluginPanelEnumFromCorePanelEnum(Panel p)
-{
-	assert_r(p != Panel::UnknownPanel);
-	return p == Panel::LeftPanel ? PluginLeftPanel : PluginRightPanel;
-}
-
-CFileCommanderViewerPlugin *CPluginEngine::viewerForCurrentFile()
-{
-	const QString currentFile = CController::get().pluginProxy().currentItemPath();
-	if (currentFile.isEmpty())
+	if (path.isEmpty())
 		return nullptr;
 
-	const auto type = QMimeDatabase().mimeTypeForFile(currentFile, QMimeDatabase::MatchContent);
-	qInfo() << "Selecting a viewer plugin for" << currentFile;
+	const auto type = QMimeDatabase().mimeTypeForFile(path, QMimeDatabase::MatchContent);
+	qInfo() << "Selecting a viewer plugin for" << path;
 	qInfo() << "File type:" << type.name() << ", aliases:" << type.aliases();
 
-	for(auto& plugin: _plugins)
+	// The text viewer is omnivorous (its canViewFile accepts any file), so it must not shadow a specialized viewer: defer any text-category viewer and use it only if nothing more specific claims the file. This keeps selection independent of _plugins order.
+	CFileCommanderViewerPlugin* textFallback = nullptr;
+	for (const auto& plugin : _plugins)
 	{
-		if (plugin.first->type() != CFileCommanderPlugin::Viewer)
+		if (plugin.instance->type() != CFileCommanderPlugin::Viewer)
 			continue;
 
-		auto* viewer = static_cast<CFileCommanderViewerPlugin*>(plugin.first.get());
+		auto* viewer = static_cast<CFileCommanderViewerPlugin*>(plugin.instance.get());
 		assert_r(viewer);
-		if (viewer && viewer->canViewFile(currentFile, type))
+		if (!viewer)
+			continue;
+
+		const QString category = viewer->category();
+		if (!requiredCategory.isEmpty() && category != requiredCategory)
+			continue;
+
+		if (!viewer->canViewFile(path, type))
+			continue;
+
+		if (category == ViewerCategory::Text)
 		{
-			qInfo() << viewer->name() << "selected";
-			return viewer;
+			if (!textFallback)
+				textFallback = viewer;
+
+			continue;
 		}
+
+		qInfo() << viewer->name() << "selected";
+		return viewer;
+	}
+
+	if (textFallback)
+	{
+		qInfo() << textFallback->name() << "selected";
+		return textFallback;
 	}
 
 	return nullptr;
